@@ -1,7 +1,20 @@
-# cw2-voicehub-plugin
+# VoiceHub 广播站排期
 
----
+Class Widgets 2 VoiceHub 排期组件：展示当天或最近未来排期，支持歌词、有效期校验、缓存、配置项。
 
-这是一个用于展示[VoiceHub](https://github.com/laoshuikaixue/VoiceHub)广播站点歌系统排期歌曲的ClassWidgets2插件。
+## 功能
+- 展示当天或最近未来的排期歌曲。
+- 自动滚动展示，支持加载/无排期/错误状态。
+- 歌词按排期时间线定位显示，支持多格式解析。
+- 支持网易云/QQ 平台歌词与元数据探测。
+- 每日缓存、指数退避重试、10 分钟冷却。
 
-Powered By LaoShui @ 2026
+## 配置
+- API 地址
+- 启用歌词
+- 固定开始时间
+- 网易 Cookie
+- 调试排期日期
+
+## 手动刷新
+- 设置页：测试连接 -> 手动刷新 -> 重新获取歌词 -> 清空歌词缓存

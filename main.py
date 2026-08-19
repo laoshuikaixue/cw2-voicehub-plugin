@@ -1,203 +1,1041 @@
-"""
-VoiceHub 广播站排期
-展示广播站当日排期歌曲，按播放顺序显示歌曲信息
-"""
 
-import time
-from datetime import datetime, timedelta, timezone
+"""VoiceHub 广播站排期"""
+from __future__ import annotations
+import json, os, re, threading
+from datetime import date, datetime, timedelta, timezone, UTC
 from pathlib import Path
-
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 import requests
 from ClassWidgets.SDK import CW2Plugin, PluginAPI, ConfigBaseModel
-from PySide6.QtCore import QTimer, Signal, QThread, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from loguru import logger
 
-WIDGET_ID = 'widget_voicehub'
-WIDGET_NAME = 'VoiceHub 广播站排期'
+WIDGET_ID = "widget_voicehub"
+WIDGET_NAME = "VoiceHub 广播站排期"
 DEFAULT_API_URL = "https://voicehub.lao-shui.top/api/songs/public"
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+LAST_RESORT_DURATION = timedelta(minutes=4)
+LOADING_TIMEOUT = timedelta(seconds=60)
+LYRIC_CACHE_VERSION = 8
 
-HEADERS = {
-    'User-Agent': (
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
-        'Chrome/91.0.4472.124 Safari/537.36 Edge/91.0.864.64'
-    )
-}
+class Song:
+    def __init__(self, data: Dict[str, Any]) -> None:
+        self.id=int(data.get("id",0) or 0)
+        self.title=(data.get("title") or "未知歌曲").strip()
+        self.artist=(data.get("artist") or "未知艺术家").strip()
+        self.requester=(data.get("requester") or "未知").strip()
+        self.vote_count=int(data.get("voteCount",0) or 0)
+        self.music_platform=(data.get("musicPlatform") or "netease").strip().lower()
+        self.music_id=(data.get("musicId") or data.get("musicMid") or str(self.id) or "").strip()
+        self.play_url=(data.get("playUrl") or data.get("play_url") or "").strip()
+        self.cover=(data.get("cover") or data.get("coverUrl") or data.get("picUrl") or data.get("albumPicUrl") or "").strip()
+    def cache_key(self) -> str:
+        p=_normalize_platform(self.music_platform)
+        m=self.music_id if self.music_id else str(self.id)
+        return f"{p}:{m}" if m else ""
+    def to_dict(self) -> Dict[str, Any]:
+        return {"id":self.id,"title":self.title,"artist":self.artist,"requester":self.requester,"voteCount":self.vote_count,"musicPlatform":self.music_platform,"musicId":self.music_id,"playUrl":self.play_url,"cover":self.cover}
 
+class ScheduleItem:
+    def __init__(self, data: Dict[str, Any]) -> None:
+        self.id=int(data.get("id",0) or 0)
+        self.play_date_str=(data.get("playDate") or "").strip()
+        self.sequence=int(data.get("sequence",0) or 0)
+        raw=data.get("song") or {}
+        self.song=Song(raw) if isinstance(raw,dict) else Song({})
+        self.play_time=data.get("playTime") or None
+    @property
+    def play_date(self) -> date:
+        try:
+            return datetime.strptime(self.play_date_str[:10],"%Y-%m-%d").date()
+        except ValueError:
+            return date.min
+    def to_dict(self) -> Dict[str, Any]:
+        return {"id":self.id,"playDate":self.play_date_str,"sequence":self.sequence,"song":self.song.to_dict(),"playTime":self.play_time}
+
+class LyricLine:
+    def __init__(self, start: timedelta, end: timedelta, text: str, translation: Optional[str]=None) -> None:
+        self.start=start; self.end=end; self.text=text or ""; self.translation=translation or None
+    def to_dict(self) -> Dict[str, Any]:
+        return {"startMs":int(self.start.total_seconds()*1000),"endMs":int(self.end.total_seconds()*1000),"text":self.text,"translation":self.translation or ""}
+    def clone(self) -> "LyricLine":
+        return LyricLine(self.start,self.end,self.text,self.translation)
+    @staticmethod
+    def from_dict(data: Dict[str, Any]) -> "LyricLine":
+        return LyricLine(timedelta(milliseconds=data.get("startMs",0) or 0),timedelta(milliseconds=data.get("endMs",0) or 0),data.get("text","") or "",data.get("translation") or None)
+
+class ScheduledSongPlayback:
+    def __init__(self, item: ScheduleItem, duration: timedelta = LAST_RESORT_DURATION) -> None:
+        self.item=item; self.duration=duration; self.lyrics: List[LyricLine]=[]; self.duration_source="fallback"; self.lyric_status="loading"
+    @property
+    def has_reliable_duration(self) -> bool:
+        return self.duration>timedelta(0) and self.duration_source!="unresolved"
+    def to_dict(self) -> Dict[str, Any]:
+        return {"item":self.item.to_dict(),"durationMs":int(self.duration.total_seconds()*1000),"durationSource":self.duration_source,"lyricStatus":self.lyric_status,"lyrics":[l.to_dict() for l in self.lyrics]}
 
 class PluginConfig(ConfigBaseModel):
     api_url: str = DEFAULT_API_URL
+    enable_lyrics: bool = True
+    broadcast_start_time: str = "12:20:00"
+    netease_cookie: str = ""
+    use_debug_schedule_date: bool = False
+    debug_schedule_date: str = "1970-01-01"
+    debug_playback_time: str = ""
 
+class LyricCacheEntry:
+    def __init__(self, data: Dict[str, Any]) -> None:
+        self.cache_key=data.get("cacheKey","")
+        self.title=data.get("title","")
+        self.artist=data.get("artist","")
+        self.duration_ms=float(data.get("durationMs",0) or 0)
+        self.duration_source=data.get("durationSource","fallback") or "fallback"
+        self.lyric_status=data.get("lyricStatus","no-lyrics") or "no-lyrics"
+        self.updated_at=datetime.fromisoformat(data.get("updatedAt","1970-01-01T00:00:00"))
+        self.lyrics=[LyricLine.from_dict(x) for x in (data.get("lyrics") or [])]
+    def dict(self) -> Dict[str, Any]:
+        return {"cacheKey":self.cache_key,"title":self.title,"artist":self.artist,"durationMs":self.duration_ms,"durationSource":self.duration_source,"lyricStatus":self.lyric_status,"updatedAt":self.updated_at.isoformat(),"lyrics":[l.to_dict() for l in self.lyrics]}
+    def is_usable(self) -> bool:
+        return self.duration_ms>0 and len(self.lyrics)>0 and self.lyric_status.lower()!="no-lyrics"
 
-class FetchThread(QThread):
-    """网络请求线程"""
-    # songs(list), display_date(str), status(str: success/no_schedule)
-    fetch_finished = Signal(list, str, str)
-    fetch_failed = Signal()
+class DailyLyricCache:
+    def __init__(self, data: Dict[str, Any]) -> None:
+        self.version=int(data.get("version",0) or 0)
+        self.date=data.get("date","")
+        self.schedule_signature=data.get("scheduleSignature","")
+        self.has_cookie=bool(data.get("hasCookie",False))
+        self.cookie_fingerprint=data.get("cookieFingerprint","")
+        self.entries: Dict[str, LyricCacheEntry] = {k: LyricCacheEntry(v) for k,v in (data.get("entries") or {}).items()}
+    def dict(self) -> Dict[str, Any]:
+        return {"version":self.version,"date":self.date,"scheduleSignature":self.schedule_signature,"hasCookie":self.has_cookie,"cookieFingerprint":self.cookie_fingerprint,"entries":{k:v.dict() for k,v in self.entries.items()}}
 
-    def __init__(self, api_url):
-        super().__init__()
-        self.max_retries = 3
-        self.api_url = api_url
+def _cache_root() -> Path:
+    base=Path(os.environ.get("APPDATA") or Path.home()/"AppData"/"Roaming")
+    return base/"ClassWidgets"/"Plugins"/"VoiceHubComponent"/"Cache"
+def _cache_path(for_date: date) -> Path:
+    return _cache_root()/f"lyrics-cache-{for_date.isoformat()}.json"
+def _load_cache(for_date: date, signature: str, fp: str) -> DailyLyricCache:
+    path=_cache_path(for_date)
+    try:
+        if path.exists():
+            cache=DailyLyricCache(json.loads(path.read_text(encoding="utf-8")))
+            if cache.version!=LYRIC_CACHE_VERSION:
+                return _fresh_cache(for_date,signature,fp)
+            if cache.schedule_signature!=signature or cache.cookie_fingerprint!=fp:
+                cache.entries.clear()
+            cache.version=LYRIC_CACHE_VERSION
+            cache.schedule_signature=signature
+            cache.cookie_fingerprint=fp
+            return cache
+    except Exception:
+        pass
+    return _fresh_cache(for_date,signature,fp)
+def _fresh_cache(for_date: date, signature: str, fp: str) -> DailyLyricCache:
+    return DailyLyricCache({"version":LYRIC_CACHE_VERSION,"date":for_date.isoformat(),"scheduleSignature":signature,"hasCookie":bool(fp),"cookieFingerprint":fp,"entries":{}})
+def _save_cache(for_date: date, cache: DailyLyricCache) -> None:
+    path=_cache_path(for_date)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp=path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(cache.dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+def _cleanup_old_caches(current: date) -> None:
+    cache_dir=_cache_root()
+    current_name=_cache_path(current).name
+    try:
+        for fp in cache_dir.glob("lyrics-cache-*.json"):
+            if fp.name!=current_name:
+                fp.unlink(missing_ok=True)
+    except Exception:
+        pass
+def _apply_cache(playback: ScheduledSongPlayback, entry: Optional[LyricCacheEntry]) -> None:
+    if not entry:
+        return
+    playback.duration_source=entry.duration_source or "fallback"
+    if playback.duration_source=="unresolved":
+        playback.duration=timedelta(0)
+    elif entry.duration_ms>0:
+        playback.duration=timedelta(milliseconds=entry.duration_ms)
+    else:
+        playback.duration=LAST_RESORT_DURATION
+    playback.lyric_status=entry.lyric_status or ("ready" if entry.lyrics else "no-lyrics")
+    playback.lyrics=[line.clone() for line in entry.lyrics]
 
-    def run(self):
-        retry_count = 0
-        while retry_count < self.max_retries:
+_LRC_TIME_RE=re.compile(r"\[(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?\]")
+_ENHANCED_WORD_RE=re.compile(r"<(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?>([^<]*)")
+_QRC_LINE_RE=re.compile(r"^\[(\d+),(\d+)\](.*)$", re.DOTALL)
+_QRC_WORD_RE=re.compile(r"([^(]*)\((\d+),(\d+)\)")
+_TTML_RE=re.compile(r'<(?:p|span)[^>]*?begin="([^"]+)"[^>]*?(?:end="([^"]+)"|dur="([^"]+)")?[^>]*>(.*?)</(?:p|span)>', re.IGNORECASE|re.DOTALL)
+_LRC_META_RE=re.compile(r"^\[(ti|ar|al|by|offset|re|ve|k):", re.IGNORECASE)
+_XML_TAG_RE=re.compile(r"<[^>]+>")
+
+def _parse_best_lyrics(payload: Any) -> List[LyricLine]:
+    if not isinstance(payload, _LyricPayload):
+        return []
+    for candidate in (payload.ttml, payload.yrc, payload.lrc):
+        if not candidate:
+            continue
+        lines=_parse_ttml(candidate) if candidate is payload.ttml else _parse_smart_lrc(candidate)
+        if lines:
+            return lines
+    return []
+
+def _parse_smart_lrc(text: Optional[str]) -> List[LyricLine]:
+    if not text:
+        return []
+    lines=text.splitlines()
+    if any(_ENHANCED_WORD_RE.search(line) for line in lines):
+        result=_parse_enhanced_lrc(text)
+        if result:
+            return result
+    if sum(len(_LRC_TIME_RE.findall(line)) for line in lines)>len(lines):
+        result=_parse_word_by_word_lrc(text)
+        if result:
+            return result
+    return _parse_line_lrc(text)
+
+def _parse_enhanced_lrc(text: str) -> List[LyricLine]:
+    result: List[LyricLine]=[]
+    for line in text.splitlines():
+        words=_ENHANCED_WORD_RE.findall(line)
+        if not words:
+            continue
+        for h,m,s,word in words:
+            h_i,m_i=int(h),int(m)
+            s_f=float(s)/1000.0 if len(s)>2 else float(s)
+            start=timedelta(seconds=h_i*60+m_i+s_f)
+            result.append(LyricLine(start, start+timedelta(seconds=1), word.strip()))
+    if len(result)>=2:
+        for i in range(len(result)-1):
+            result[i].end=result[i+1].start
+    return result
+
+def _parse_word_by_word_lrc(text: str) -> List[LyricLine]:
+    result: List[LyricLine]=[]
+    for line in text.splitlines():
+        matches=_LRC_TIME_RE.findall(line)
+        if len(matches)<=1:
+            continue
+        text_part=_LRC_TIME_RE.sub("",line).strip()
+        if not text_part:
+            continue
+        for idx,(h,m,s) in enumerate(matches):
+            h_i,m_i=int(h),int(m)
+            s_f=float(s)/1000.0 if s and len(s)>2 else float(s or 0)
+            start=timedelta(seconds=h_i*60+m_i+s_f)
+            end=timedelta(0)
+            if idx+1<len(matches):
+                nh,nm,ns=matches[idx+1]
+                ns_f=float(ns)/1000.0 if ns and len(ns)>2 else float(ns or 0)
+                end=timedelta(seconds=int(nh)*60+int(nm)+ns_f)
+            else:
+                end=start+timedelta(seconds=1)
+            result.append(LyricLine(start,end,text_part))
+    return result
+
+def _parse_line_lrc(text: str) -> List[LyricLine]:
+    result: List[LyricLine]=[]
+    for line in text.splitlines():
+        line=line.strip()
+        if not line or _LRC_META_RE.match(line):
+            continue
+        times=_LRC_TIME_RE.findall(line)
+        if not times:
+            continue
+        content=_LRC_TIME_RE.sub("",line).strip()
+        if not content:
+            continue
+        start=_parse_lrc_line_time(int(times[0][0]), int(times[0][1]), _safe_float(times[0][2]))
+        end=start+timedelta(seconds=3)
+        if len(times)>1:
+            end=_parse_lrc_line_time(int(times[1][0]), int(times[1][1]), _safe_float(times[1][2]))
+        result.append(LyricLine(start,end,content))
+    return result
+
+def _parse_qrc(text: str) -> List[LyricLine]:
+    result: List[LyricLine]=[]
+    for line in text.splitlines():
+        m=_QRC_LINE_RE.match(line)
+        if not m:
+            continue
+        begin=timedelta(milliseconds=int(m.group(1)))
+        dur=timedelta(milliseconds=int(m.group(2)))
+        content=_XML_TAG_RE.sub("", m.group(3)).strip()
+        words=_QRC_WORD_RE.findall(content)
+        if words:
+            per_word=dur/max(len(words),1)
+            cursor=begin
+            for word,_,_ in words:
+                nxt=cursor+per_word
+                result.append(LyricLine(cursor,nxt,word.strip()))
+                cursor=nxt
+        else:
+            result.append(LyricLine(begin,begin+dur,content))
+    return result
+
+def _parse_ttml(text: str) -> List[LyricLine]:
+    if not text:
+        return []
+    result: List[LyricLine]=[]
+    for m in _TTML_RE.finditer(text):
+        begin_s=_parse_timecode(m.group(1))
+        end_s=_parse_timecode(m.group(2)) if m.group(2) else None
+        dur_s=_parse_timecode(m.group(3)) if m.group(3) else None
+        content=m.group(4).strip()
+        if not content:
+            continue
+        start=timedelta(seconds=begin_s)
+        end=timedelta(seconds=end_s if end_s is not None else begin_s+(dur_s or 3))
+        result.append(LyricLine(start,end,_XML_TAG_RE.sub("",content)))
+    return result
+
+def _parse_timecode(value: str) -> float:
+    value=value.strip()
+    if not value:
+        return 0.0
+    parts=value.split(":")
+    try:
+        if len(parts)==3:
+            h,m,s=parts
+            return int(h)*3600+int(m)*60+float(s)
+        if len(parts)==2:
+            m,s=parts
+            return int(m)*60+float(s)
+        return float(parts[0])
+    except ValueError:
+        return 0.0
+
+def _safe_float(value: Optional[str]) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+def _parse_lrc_line_time(h: int, m: int, s: Optional[float]) -> timedelta:
+    seconds=h*60+m
+    if s is None:
+        return timedelta(seconds=seconds)
+    if s>59:
+        seconds+=s/100.0
+    else:
+        seconds+=s
+    return timedelta(seconds=seconds)
+
+def _estimated_duration_from_lyrics(lyrics: List[LyricLine]) -> timedelta:
+    if not lyrics:
+        return timedelta(0)
+    last=max((line.end for line in lyrics), default=timedelta(0))
+    return last+timedelta(seconds=3) if last>timedelta(seconds=30) else timedelta(0)
+
+def _align_translations(lyrics: List[LyricLine], translations: List[LyricLine]) -> None:
+    if not translations:
+        return
+    i=j=0
+    tolerance=timedelta(milliseconds=300)
+    while i<len(lyrics) and j<len(translations):
+        diff=lyrics[i].start-translations[j].start
+        if abs(diff.total_seconds())<=tolerance.total_seconds():
+            lyrics[i].translation=translations[j].text
+            i+=1; j+=1
+        elif diff<timedelta(0):
+            i+=1
+        else:
+            j+=1
+
+def _to_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+def _normalize_platform(platform: str) -> str:
+    value=(platform or "").strip().lower()
+    return value if value else "netease"
+
+def _normalize_tencent_music_id(music_id: str) -> str:
+    value=music_id.strip()
+    return value[6:] if value.lower().startswith("qqmid:") else value
+
+_LEGACY_NUMERIC_RE=re.compile(r"^\d+$")
+def _is_tencent_legacy_id(music_id: str) -> bool:
+    return bool(_LEGACY_NUMERIC_RE.match(_normalize_tencent_music_id(music_id)))
+
+def _vkeys_id_param(platform: str, music_id: str) -> Tuple[str, str]:
+    if platform=="tencent":
+        normalized=_normalize_tencent_music_id(music_id)
+        return ("id", normalized) if _is_tencent_legacy_id(normalized) else ("mid", normalized)
+    return ("id", music_id.strip())
+
+def _tencent_native_param(music_id: str) -> Tuple[str, str]:
+    normalized=_normalize_tencent_music_id(music_id)
+    return ("songid", normalized) if _is_tencent_legacy_id(normalized) else ("songmid", normalized)
+
+def _song_cache_key(item: ScheduleItem) -> str:
+    platform=_normalize_platform(item.song.music_platform)
+    music_id=item.song.music_id if item.song.music_id else str(item.song.id)
+    return f"{platform}:{music_id}" if music_id else ""
+
+def _schedule_signature(items: List[ScheduleItem]) -> str:
+    return "|".join(f"{it.id}:{it.song.id}:{_normalize_platform(it.song.music_platform)}:{it.song.music_id if it.song.music_id else it.song.id}:{it.sequence}" for it in sorted(items, key=lambda x: x.sequence))
+
+def _cookie_fingerprint(cookie: str) -> str:
+    if not cookie:
+        return ""
+    return str(hash(cookie.strip()) & 0xFFFFFFFF)
+
+def _try_parse_debug_time(value: str) -> Optional[datetime]:
+    text=(value or "").strip()
+    if not text:
+        return None
+    tz=timezone(timedelta(hours=8))
+    for fmt in (r"%Y-%m-%d %H:%M:%S", r"%Y-%m-%d %H:%M", r"%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=tz)
+        except ValueError:
+            pass
+    hm=_try_parse_clock(text)
+    if hm is not None:
+        return datetime.combine(_now_bj().date(), datetime.min.time(), tzinfo=tz)+hm
+    return None
+
+def _try_parse_clock(value: str) -> Optional[timedelta]:
+    text=(value or "").strip()
+    if not text:
+        return None
+    for fmt in (r"%H:%M:%S", r"%H:%M"):
+        try:
+            t=datetime.strptime(text, fmt)
+            return timedelta(hours=t.hour, minutes=t.minute, seconds=t.second)
+        except ValueError:
+            pass
+    return None
+
+def _resolve_start_time(playback_plan: List[ScheduledSongPlayback], configured: str) -> timedelta:
+    parsed=_try_parse_clock(configured)
+    if parsed is not None:
+        return parsed
+    first=next((x.item.play_time for x in playback_plan if x.item.play_time), None)
+    if first:
+        parsed=_try_parse_clock(first.get("startTime") or first.get("start_time") or "")
+        if parsed is not None:
+            return parsed
+    return timedelta(0)
+
+def _now_bj() -> datetime:
+    return datetime.now(UTC).astimezone(timezone(timedelta(hours=8)))
+
+def _deep_get(obj: Dict[str, Any], *keys: str) -> Any:
+    cur=obj
+    for key in keys:
+        if isinstance(cur, dict) and key in cur:
+            cur=cur[key]
+        else:
+            return None
+    return cur
+
+def _try_get(obj: Dict[str, Any], *keys: str) -> Any:
+    cur=obj
+    for key in keys:
+        if isinstance(cur, dict) and key in cur:
+            cur=cur[key]
+        else:
+            return None
+    return cur
+
+def _http_get_text(url: str, session: Optional[requests.Session]=None) -> str:
+    requester=session or requests
+    resp=requester.get(url, headers=HEADERS, timeout=12, proxies={"http":None,"https":None})
+    resp.raise_for_status()
+    return resp.text
+
+def _origin_from_url(api_url: str) -> Optional[str]:
+    try:
+        parsed=requests.utils.urlparse(api_url)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    except Exception:
+        pass
+    return None
+
+def _json_or_empty(text: str) -> Dict[str, Any]:
+    try:
+        data=json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, ValueError):
+        return {}
+
+class _LyricPayload:
+    __slots__=("lrc","translation","yrc","ttml")
+    def __init__(self, lrc: Optional[str]=None, translation: Optional[str]=None, yrc: Optional[str]=None, ttml: Optional[str]=None) -> None:
+        self.lrc=lrc; self.translation=translation; self.yrc=yrc; self.ttml=ttml
+_LYRIC_EMPTY=_LyricPayload()
+
+class _HttpError(Exception):
+    pass
+
+class _DurationProbe:
+    def __init__(self, duration: timedelta, source: str) -> None:
+        self.duration=duration; self.source=source
+_DURATION_EMPTY=_DurationProbe(timedelta(0), "")
+
+class LyricsResolutionThread(QThread):
+    resolution_finished=Signal(list, timedelta, str, str)
+    def __init__(self, items: List[ScheduleItem], api_url: str, use_lyrics: bool, cookie: str, parent: Optional[QObject]=None) -> None:
+        super().__init__(parent)
+        self.items=items; self.api_url=api_url; self.use_lyrics=use_lyrics; self.cookie=cookie
+        self._session=requests.Session(); self._session.headers.update(HEADERS)
+    def run(self) -> None:
+        origin=_origin_from_url(self.api_url)
+        today=_now_bj().date(); signature=_schedule_signature(self.items); fp=_cookie_fingerprint(self.cookie)
+        cache=_load_cache(today, signature, fp)
+        results: List[Dict[str, Any]]=[]
+        for item in self.items:
+            key=_song_cache_key(item)
+            entry=cache.entries.get(key) if key else None
+            if not entry or not entry.is_usable() or not self.use_lyrics:
+                entry=self._resolve_item(item, origin, cache, key) if key else None
+            result={"item":item.to_dict(),"durationMs":int(LAST_RESORT_DURATION.total_seconds()*1000),"durationSource":"fallback","lyricStatus":"no-lyrics","lyrics":[]}
+            if entry and self.use_lyrics and entry.is_usable():
+                result={"item":item.to_dict(),"durationMs":int(entry.duration_ms),"durationSource":entry.duration_source,"lyricStatus":entry.lyric_status,"lyrics":[l.to_dict() for l in entry.lyrics]}
+            elif entry:
+                result={"item":item.to_dict(),"durationMs":int(LAST_RESORT_DURATION.total_seconds()*1000),"durationSource":entry.duration_source or "fallback","lyricStatus":"no-lyrics","lyrics":[]}
+            results.append(result)
+        _save_cache(today, cache); _cleanup_old_caches(today)
+        self.resolution_finished.emit(results, timedelta(0), "", "")
+    def _resolve_item(self, item: ScheduleItem, origin: Optional[str], cache: DailyLyricCache, key: str) -> LyricCacheEntry:
+        try:
+            payload=self._fetch_lyrics(item.song, origin)
+            lyrics=_parse_best_lyrics(payload)
+            if payload.translation:
+                _align_translations(lyrics, _parse_smart_lrc(payload.translation))
+            estimated=_estimated_duration_from_lyrics(lyrics)
+            official=self._fetch_official_duration(item.song, origin)
+            duration, source=_pick_duration(official, estimated, lyrics, item.song)
+            entry=LyricCacheEntry({"cacheKey":key,"title":item.song.title,"artist":item.song.artist,"durationMs":int(duration.total_seconds()*1000),"durationSource":source,"lyricStatus":"ready" if lyrics else "no-lyrics","updatedAt":_now_bj().isoformat(),"lyrics":[l.to_dict() for l in lyrics]})
+            cache.entries[key]=entry
+            return entry
+        except Exception as exc:
+            logger.debug("resolve song failed for {}: {}", item.song.title, exc)
+            entry=LyricCacheEntry({"cacheKey":key,"title":item.song.title,"artist":item.song.artist,"durationMs":0,"durationSource":"unresolved","lyricStatus":"error","updatedAt":_now_bj().isoformat(),"lyrics":[]})
+            cache.entries[key]=entry
+            return entry
+    def _fetch_lyrics(self, song: Song, origin: Optional[str]) -> _LyricPayload:
+        if not origin:
+            return _LYRIC_EMPTY
+        platform=_normalize_platform(song.music_platform)
+        music_id=song.music_id or str(song.id)
+        if not music_id:
+            return _LYRIC_EMPTY
+        last_error: Optional[Exception]=None
+        for attempt in range(1,4):
             try:
-                response = requests.get(self.api_url, headers=HEADERS, proxies={'http': None, 'https': None})
-                response.raise_for_status()
-                data = response.json()
+                if platform in ("tencent","qq"):
+                    return self._fetch_tencent_lyrics(music_id, origin)
+                return self._fetch_netease_lyrics(music_id, origin)
+            except Exception as exc:
+                last_error=exc
+                if attempt<3:
+                    self.msleep(300*attempt)
+        if last_error:
+            logger.debug("lyrics fetch errors: {}", last_error)
+        return _LYRIC_EMPTY
+    def _fetch_netease_lyrics(self, music_id: str, origin: str) -> _LyricPayload:
+        lrc_text=_http_get_text(f"{origin}/api/api-enhanced/netease/lyric?id={music_id}", self._session)
+        yrc_text=_http_get_text(f"{origin}/api/api-enhanced/netease/lyric/new?id={music_id}", self._session)
+        lrc,trans=self._parse_netease(lrc_text)
+        yrc=None
+        if yrc_text:
+            try:
+                data=json.loads(yrc_text)
+                yrc=_deep_get(data,"yrc","lyric") or None
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return _LyricPayload(lrc,trans,yrc,None)
+    def _fetch_tencent_lyrics(self, music_id: str, origin: str) -> _LyricPayload:
+        id_key,id_value=_tencent_native_param(music_id)
+        text=_http_get_text(f"{origin}/api/native-api/lyric/tx?{id_key}={id_value}", self._session)
+        data=_json_or_empty(text)
+        if data.get("success") is False or not data.get("data"):
+            raise _HttpError("Tencent lyric API failure")
+        inner=data.get("data") or {}
+        lrc=(inner.get("lrc") or {}).get("lyric") or inner.get("lrc") or ""
+        trans=(inner.get("tlyric") or {}).get("lyric") or inner.get("trans") or ""
+        return _LyricPayload(lrc,trans,None,None)
+    def _parse_netease(self, text: str) -> Tuple[str, str]:
+        data=_json_or_empty(text)
+        if data.get("code") not in (None,200,0):
+            raise _HttpError(f"Netease lyric code={data.get('code')}")
+        return _deep_get(data,"lrc","lyric") or "", _deep_get(data,"tlyric","lyric") or ""
+    def _fetch_official_duration(self, song: Song, origin: str) -> _DurationProbe:
+        platform=_normalize_platform(song.music_platform)
+        music_id=song.music_id or str(song.id)
+        try:
+            return self._fetch_tencent_official_duration(music_id, origin) if platform in ("tencent","qq") else self._fetch_netease_official_duration(music_id, origin)
+        except Exception as exc:
+            logger.debug("official duration error: {}", exc)
+            return _DURATION_EMPTY
+    def _fetch_netease_official_duration(self, music_id: str, origin: str) -> _DurationProbe:
+        cookie=self.cookie.strip() if self.cookie else ""
+        qs=f"/api/api-enhanced/netease/song/url/v1?id={music_id}&level=exhigh"
+        qs+="" if cookie else "&unblock=true"
+        qs+=f"&unblock=false&cookie={quote(cookie)}" if cookie else ""
+        return self._probe_music_url(f"{origin}{qs}")
+    def _probe_music_url(self, url: str) -> _DurationProbe:
+        text=_http_get_text(url, self._session)
+        data=_json_or_empty(text)
+        body=_try_get(data,"data") or data
+        if isinstance(body,list) and body:
+            body=body[0]
+        if isinstance(body,dict):
+            dt=_to_float(_try_get(body,"time"))
+            if dt>0:
+                return _DurationProbe(timedelta(milliseconds=dt), "metadata-url")
+            est=_estimate_audio_duration(body)
+            if est>timedelta(0):
+                return _DurationProbe(est, "audio-estimated")
+        return _DURATION_EMPTY
+    def _fetch_netease_detail_duration(self, music_id: str, origin: str) -> _DurationProbe:
+        text=_http_get_text(f"{origin}/api/api-enhanced/netease/song/detail?ids={music_id}", self._session)
+        data=_json_or_empty(text)
+        songs=_try_get(data,"songs")
+        if isinstance(songs,list) and songs:
+            dt=_to_float(_try_get(songs[0],"dt")) or _to_float(_try_get(songs[0],"duration"))
+            if dt>0:
+                return _DurationProbe(timedelta(milliseconds=dt), "metadata")
+        return _DURATION_EMPTY
+    def _fetch_tencent_official_duration(self, music_id: str, origin: str) -> _DurationProbe:
+        key,val=_vkeys_id_param("tencent", music_id)
+        url=f"https://api.vkeys.cn/v2/music/tencent?{key}={val}"
+        text=_http_get_text(url, self._session)
+        data=_json_or_empty(text)
+        inner=_try_get(data,"data")
+        if not isinstance(inner,dict):
+            return _DURATION_EMPTY
+        duration=_to_float(_try_get(inner,"duration")) or _to_float(_try_get(inner,"interval"))
+        if duration<=0:
+            return _DURATION_EMPTY
+        return _DurationProbe(timedelta(milliseconds=duration) if duration>10000 else timedelta(seconds=duration), "metadata")
 
-                if isinstance(data, list) and data:
-                    # 获取今天的日期 (北京时间 UTC+8)
-                    tz_cn = timezone(timedelta(hours=8))
-                    today = datetime.now(tz_cn).date()
+def _pick_duration(official: _DurationProbe, estimated: timedelta, lyrics: List[LyricLine], song: Song) -> Tuple[timedelta, str]:
+    if official.duration>timedelta(0):
+        if _is_duration_trusted(official.duration, estimated):
+            return official.duration, official.source
+        fallback=_fetch_fallback_audio_duration(song, estimated)
+        if fallback.duration>timedelta(0):
+            return fallback.duration, fallback.source
+        return _build_estimated(estimated, lyrics)
+    fallback=_fetch_fallback_audio_duration(song, estimated)
+    if fallback.duration>timedelta(0):
+        return fallback.duration, fallback.source
+    return _build_estimated(estimated, lyrics)
 
-                    # 1. 尝试获取今天的歌曲
-                    today_songs = []
-                    for item in data:
-                        # playDate 格式如 "2023-10-01T00:00:00.000Z"
-                        # 简单处理：截取前10位日期
-                        play_date_str = item.get('playDate', '')[:10]
-                        try:
-                            play_date = datetime.strptime(play_date_str, '%Y-%m-%d').date()
-                        except ValueError:
-                            continue
+def _build_estimated(estimated: timedelta, lyrics: List[LyricLine]) -> Tuple[timedelta, str]:
+    duration=estimated if estimated>timedelta(0) else LAST_RESORT_DURATION
+    return duration, "fallback"
 
-                        if play_date == today:
-                            today_songs.append(item)
+def _is_duration_trusted(official: timedelta, estimated: timedelta) -> bool:
+    if official<=timedelta(0):
+        return False
+    if estimated<=timedelta(0):
+        return True
+    delta=abs((official-estimated).total_seconds())
+    if delta<=8:
+        return True
+    if delta>90:
+        return False
+    return delta/official.total_seconds()<=0.35
 
-                    today_songs.sort(key=lambda x: x.get('sequence', 0))
+def _fetch_fallback_audio_duration(song: Song, lyric_duration: timedelta) -> _DurationProbe:
+    platform=_normalize_platform(song.music_platform)
+    music_id=song.music_id or str(song.id)
+    if not music_id:
+        return _DURATION_EMPTY
+    urls: List[Tuple[str,str]]=[]
+    if platform in ("tencent","qq"):
+        key,val=_vkeys_id_param(platform, music_id)
+        urls.append(("vkeys", f"https://api.vkeys.cn/v2/music/{platform}?{key}={val}"))
+    else:
+        urls.append(("rrvenn", f"https://music.rrvenn.cn/api/song?url={music_id}&level=exhigh"))
+        urls.append(("vkeys", f"https://api.vkeys.cn/v2/music/netease?id={music_id}&quality=4"))
+        urls.append(("mieta", f"https://api.mieta.cc/meting/?server=netease&type=song&id={music_id}"))
+    for source,url in urls:
+        try:
+            text=_http_get_text(url)
+            data=_json_or_empty(text)
+            body=_try_get(data,"data") or data
+            if isinstance(body,list) and body:
+                body=body[0]
+            if isinstance(body,dict):
+                dur=_probe_duration_from_body(body)
+                if dur>timedelta(0):
+                    return _DurationProbe(dur, f"{source}-audio")
+        except Exception:
+            continue
+    return _DURATION_EMPTY
 
-                    if today_songs:
-                        self.fetch_finished.emit(today_songs, today.strftime('%Y/%m/%d'), "success")
-                        return
+def _probe_duration_from_body(body: Dict[str, Any]) -> timedelta:
+    dt=_to_float(_try_get(body,"duration")) or _to_float(_try_get(body,"interval"))
+    if dt>0:
+        return timedelta(milliseconds=dt) if dt>10000 else timedelta(seconds=dt)
+    url=_try_get(body,"url")
+    if not url:
+        return timedelta(0)
+    try:
+        head=requests.head(url, headers=HEADERS, timeout=8, allow_redirects=True, proxies={"http":None,"https":None})
+        size=head.headers.get("Content-Length")
+        head.close()
+        if size and int(size)>0:
+            resp=requests.get(url, headers=HEADERS, timeout=12, allow_redirects=True, proxies={"http":None,"https":None}, stream=True)
+            try:
+                return _estimate_duration_from_headers(resp, int(size))
+            finally:
+                resp.close()
+    except Exception:
+        pass
+    return timedelta(0)
 
-                    # 2. 如果今天没有，查找未来最近的排期
-                    logger.warning("今天没有找到歌曲排期，尝试查找往后最近的排期")
-                    future_dates = {}
-                    for item in data:
-                        play_date_str = item.get('playDate', '')[:10]
-                        try:
-                            play_date = datetime.strptime(play_date_str, '%Y-%m-%d').date()
-                        except ValueError:
-                            continue
+def _estimate_duration_from_headers(resp: requests.Response, total_size: int) -> timedelta:
+    ct=resp.headers.get("Content-Type","")
+    if "audio" not in ct:
+        return timedelta(0)
+    bitrate_kbps=128
+    try:
+        raw=resp.raw.read(131072)
+        bitrate_kbps=_read_mp3_bitrate(raw) or 128
+    except Exception:
+        pass
+    return timedelta(seconds=max(total_size*8/(bitrate_kbps*1000),0))
 
-                        if play_date > today:
-                            if play_date not in future_dates:
-                                future_dates[play_date] = []
-                            future_dates[play_date].append(item)
+def _read_mp3_bitrate(data: bytes) -> Optional[float]:
+    offset=_skip_id3(data)
+    for i in range(offset, len(data)-4):
+        if data[i]!=0xFF or (data[i+1]&0xE0)!=0xE0:
+            continue
+        ver=(data[i+1]>>3)&0x03
+        layer=(data[i+1]>>1)&0x03
+        br_idx=(data[i+2]>>4)&0x0F
+        sr_idx=(data[i+2]>>2)&0x03
+        pad=(data[i+2]>>1)&0x01
+        if ver==1 or layer==0 or br_idx in (0,15) or sr_idx==3:
+            continue
+        kbps=_mp3_bitrate_table(ver,layer,br_idx)
+        sample_rate=_mp3_sample_rate(ver,sr_idx)
+        if kbps<=0 or sample_rate<=0:
+            continue
+        frame_len=_mp3_frame_length(ver,layer,kbps*1000,sample_rate,pad)
+        if frame_len<=0 or i+frame_len+3>=len(data):
+            continue
+        if data[i+frame_len]==0xFF and (data[i+frame_len+1]&0xE0)==0xE0:
+            n_br_idx=(data[i+frame_len+2]>>4)&0x0F
+            n_kbps=_mp3_bitrate_table(ver,layer,n_br_idx)
+            n_sr_idx=(data[i+frame_len+2]>>2)&0x03
+            if abs((n_kbps or 0)-kbps)<0.5 and _mp3_sample_rate(ver,n_sr_idx)==sample_rate:
+                return float(kbps)
+    return None
 
-                    if future_dates:
-                        nearest_date = min(future_dates.keys())
-                        nearest_songs = future_dates[nearest_date]
-                        nearest_songs.sort(key=lambda x: x.get('sequence', 0))
+def _skip_id3(data: bytes) -> int:
+    if len(data)<10 or data[0]!=0x49 or data[1]!=0x44 or data[2]!=0x33:
+        return 0
+    size=((data[6]&0x7F)<<21)|((data[7]&0x7F)<<14)|((data[8]&0x7F)<<7)|(data[9]&0x7F)
+    skip=10+size
+    if (data[5]&0x10)!=0:
+        skip+=10
+    return min(skip, len(data))
 
-                        logger.info(f"找到往后最近的排期日期: {nearest_date}")
-                        self.fetch_finished.emit(nearest_songs, nearest_date.strftime('%Y/%m/%d'), "success")
-                        return
-                    else:
-                        logger.warning("未找到任何往后的排期")
-                        self.fetch_finished.emit([], "", "no_schedule")
-                        return
-                else:
-                    logger.error("API返回空数据或格式错误")
+def _mp3_sample_rate(version_bits: int, index: int) -> int:
+    if version_bits==3:
+        return [44100,48000,32000,0][index]
+    if version_bits==2:
+        return [22050,24000,16000,0][index]
+    return [11025,12000,8000,0][index]
 
-            except Exception as e:
-                logger.error(f"请求失败: {e}")
+def _mp3_bitrate_table(version_bits: int, layer_bits: int, index: int) -> int:
+    tables={(3,3):[0,32,64,96,128,160,192,224,256,288,320,352,384,416,448,0],(3,2):[0,32,48,56,64,80,96,112,128,160,192,224,256,320,384,0],(3,1):[0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0]}
+    if version_bits==2 and layer_bits==3:
+        return [0,32,32,48,56,64,80,96,112,128,144,160,176,192,224,256][index]
+    if version_bits==2 and layer_bits in (1,2):
+        return [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160,192][index]
+    table=tables.get((version_bits,layer_bits))
+    return table[index] if table and 0<=index<len(table) else 0
 
-            retry_count += 1
-            time.sleep(2)
+def _mp3_frame_length(ver: int, layer: int, bitrate: int, sample_rate: int, padding: int) -> int:
+    if bitrate<=0 or sample_rate<=0:
+        return 0
+    if layer==3:
+        return ((12*bitrate)/sample_rate+padding)*4
+    return (144*bitrate)/sample_rate+padding
 
-        self.fetch_failed.emit()
+class NetworkThread(QThread):
+    fetch_done=Signal(dict, str)
+    def __init__(self, api_url: str, parent: Optional[QObject]=None) -> None:
+        super().__init__(parent)
+        self.api_url=api_url; self.max_retries=3
+    def run(self) -> None:
+        for attempt in range(self.max_retries):
+            try:
+                resp=requests.get(self.api_url, headers=HEADERS, timeout=12, proxies={"http":None,"https":None})
+                resp.raise_for_status()
+                raw=resp.text or "[]"
+                data=_safe_json(raw)
+                schedules=_extract_schedules(data)
+                for item in schedules:
+                    if item.get("song") and isinstance(item["song"],dict):
+                        if item.get("requester") and isinstance(item["requester"],dict):
+                            item["requester"]=item["requester"].get("name") or item["requester"].get("username") or "未知"
+                        elif "requester" not in item:
+                            item["requester"]="未知"
+                self.fetch_done.emit({"ok":True,"schedules":schedules}, "")
+                return
+            except requests.RequestException as exc:
+                logger.debug("schedule fetch attempt {} failed: {}", attempt+1, exc)
+            except Exception as exc:
+                logger.debug("schedule fetch error: {}", exc)
+            if attempt<self.max_retries-1:
+                self.msleep(2000*(attempt+1))
+        self.fetch_done.emit({"error":"network"}, "")
 
+def _safe_json(raw: str) -> Any:
+    try:
+        data=json.loads(raw)
+        return data
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+def _extract_schedules(data: Any) -> List[Dict[str, Any]]:
+    schedules: List[Dict[str, Any]]=[]
+    if isinstance(data,dict) and isinstance(data.get("data"),dict) and isinstance(data["data"].get("schedules"),list):
+        schedules=data["data"]["schedules"]
+    elif isinstance(data,dict) and isinstance(data.get("songs"),list):
+        schedules=data["songs"]
+    elif isinstance(data,dict) and isinstance(data.get("playlist"),list):
+        schedules=data["playlist"]
+    elif isinstance(data,list):
+        schedules=data
+    return schedules
 
 class Plugin(CW2Plugin):
-    # songs(list), display_date(str), status(str)
     contentUpdated = Signal(list, str, str)
-
-    def __init__(self, api: PluginAPI):
+    scheduleDataUpdated = Signal(list)
+    playbackStateChanged = Signal()
+    def __init__(self, api: PluginAPI) -> None:
         super().__init__(api)
-        self.api = api
-
-        # 缓存数据
-        self.songs = []
-        self.display_date = ""
-        self.status = "loading"  # loading, success, error, no_schedule
-
-        # 注册配置
-        self.config = PluginConfig()
-
-        # 重试定时器
-        self.retry_timer = QTimer()
-        self.retry_timer.timeout.connect(self.update_songs)
-
-        # 定期更新定时器 (1小时)
-        self.update_timer = QTimer()
-        self.update_timer.timeout.connect(self.update_songs)
-
-    def on_load(self):
+        self.api=api; self.config=PluginConfig()
+        self.display_date=""; self.status="loading"; self.songs: List[Dict[str, Any]]=[]
+        self.playback_plan: List[Dict[str, Any]]=[]
+        self._network_worker: Optional[NetworkThread]=None
+        self._lyric_thread: Optional[LyricsResolutionThread]=None
+        self._retry_timer=QTimer(); self._retry_timer.setSingleShot(True); self._retry_timer.timeout.connect(self._refresh_schedule)
+        self._update_timer=QTimer(); self._update_timer.timeout.connect(self._refresh_schedule)
+        self._loading_timer=QTimer(); self._loading_timer.setSingleShot(True); self._loading_timer.timeout.connect(self._on_loading_timeout)
+        self._last_failure: Optional[datetime]=None; self._retry_count=0; self._stop_event=threading.Event()
+    def on_load(self) -> None:
         super().on_load()
-
-        # 注册配置
         self.api.config.register_plugin_model(self.meta.get("id"), self.config)
-
-        # 注册设置页面
-        settings_qml_path = Path(__file__).parent / "settings.qml"
-        self.api.ui.register_settings_page(self, settings_qml_path, "VoiceHub 设置", "ic_fluent_settings_20_regular")
-
-        # 注册小组件
-        widget_qml_path = Path(__file__).parent / "widget_voicehub.qml"
-        self.api.widgets.register(
-            widget_id=WIDGET_ID,
-            name=WIDGET_NAME,
-            qml_path=widget_qml_path,
-            backend_obj=self
-        )
-
-        self.update_timer.start(60 * 60 * 1000)
-        logger.info("VoiceHub插件加载成功！")
-        # 延迟更新
-        QTimer.singleShot(100, self.update_songs)
-
-    def update_songs(self):
-        """启动更新"""
-        self.status = "loading"
-        self.contentUpdated.emit([], "", "loading")
-        self.retry_timer.stop()
-
-        api_url = self.config.api_url or DEFAULT_API_URL
-        self.worker_thread = FetchThread(api_url)
-        self.worker_thread.fetch_finished.connect(self.handle_success)
-        self.worker_thread.fetch_failed.connect(self.handle_failure)
-        self.worker_thread.start()
-
+        widget_qml_path=Path(__file__).parent/"widget_voicehub.qml"
+        settings_qml_path=Path(__file__).parent/"settings.qml"
+        self.api.widgets.register(WIDGET_ID, WIDGET_NAME, widget_qml_path, self)
+        self.api.ui.register_settings_page(settings_qml_path, "VoiceHub 设置", "ic_fluent_settings_20_regular")
+        self._update_timer.start(60*60*1000)
+        logger.info("VoiceHub plugin loaded.")
+        QTimer.singleShot(100, self._refresh_schedule)
+    def on_unload(self) -> None:
+        self._stop_event.set()
+        self._retry_timer.stop(); self._update_timer.stop(); self._loading_timer.stop()
+        if self._network_worker:
+            self._network_worker.fetch_done.disconnect()
+            self._network_worker.quit(); self._network_worker.wait(1500); self._network_worker=None
+        logger.info("VoiceHub plugin unloaded.")
     @Slot()
-    def init_content(self):
-        """QML初始化时调用"""
-        logger.info("QML requested content initialization")
-        self.contentUpdated.emit(self.songs, self.display_date, self.status)
-
-    def handle_success(self, songs, display_date, status):
-        """处理成功响应 (包括 no_schedule)"""
-        self.songs = songs
-        self.display_date = display_date
-        self.status = status
-
-        self.contentUpdated.emit(songs, display_date, status)
-
-        if status == "success":
-            logger.info(f"VoiceHub排期更新成功: {display_date}, 共{len(songs)}首")
+    def _refresh_schedule(self) -> None:
+        if self._stop_event.is_set():
+            return
+        self._retry_timer.stop(); self._update_timer.stop()
+        self._loading_timer.start(int(LOADING_TIMEOUT.total_seconds()*1000))
+        self.status="loading"; self.contentUpdated.emit([], "", "loading")
+        api_url=self.config.api_url or DEFAULT_API_URL
+        if self._network_worker:
+            self._network_worker.fetch_done.disconnect()
+            self._network_worker.quit(); self._network_worker.wait(500)
+        self._network_worker=NetworkThread(api_url)
+        self._network_worker.fetch_done.connect(self._handle_network_result)
+        self._network_worker.start()
+    def _on_loading_timeout(self) -> None:
+        if self.status=="loading":
+            self._set_state("error", "加载超时，正在重试")
+            self._schedule_retry()
+    def _handle_network_result(self, result: Dict[str, Any], unused_date: str) -> None:
+        self._loading_timer.stop()
+        if self._stop_event.is_set():
+            return
+        if not result.get("ok"):
+            self._set_state("error", "获取排期失败，10分钟后重试")
+            self._last_failure=datetime.now(UTC).astimezone(timezone(timedelta(hours=8)))
+            self._retry_count+=1
+            self._schedule_retry()
+            return
+        schedules=result.get("schedules", [])
+        if not schedules:
+            self._set_state("no_schedule", "暂无排期数据")
+            return
+        todays=_select_display_schedule(schedules, self._resolve_anchor_date())
+        if not todays:
+            self._set_state("no_schedule", "暂无排期数据")
+            return
+        self.songs=todays; self.playback_plan=[]; self.display_date=todays[0].get("playDate","")[:10]
+        self.playbackStateChanged.emit()
+        self.status="success"; self.contentUpdated.emit(self.songs, self.display_date, "success")
+        self.scheduleDataUpdated.emit(self.songs)
+        self._retry_count=0; self._last_failure=None
+        self._update_timer.start(60*60*1000)
+        self._start_lyric_resolution(todays)
+    def _resolve_anchor_date(self) -> date:
+        anchor = _now_bj().date()
+        if self.config.use_debug_schedule_date:
+            try:
+                anchor = datetime.strptime(self.config.debug_schedule_date, "%Y-%m-%d").date()
+            except ValueError as exc:
+                logger.debug("VoiceHub debug date parse failed: {} -> {}"
+                + " / value={}", exc, self.config.debug_schedule_date, self.config.debug_schedule_date)
+        logger.debug("VoiceHub schedule anchor date: {}"
+        + " / use_debug={} / debug_date={}", anchor, self.config.use_debug_schedule_date, self.config.debug_schedule_date)
+        return anchor
+        self._retry_timer.start(delay)
+    def _set_state(self, status: str, message: str) -> None:
+        self.status=status
+        if status=="success":
+            self.contentUpdated.emit(self.songs, self.display_date, status)
         else:
-            logger.info("暂无排期")
+            self.contentUpdated.emit([], "", status)
+    def _start_lyric_resolution(self, items: List[Dict[str, Any]]) -> None:
+        if not self.config.enable_lyrics:
+            self.playback_plan=[{"item":item,"durationMs":int(LAST_RESORT_DURATION.total_seconds()*1000),"durationSource":"fallback","lyricStatus":"no-lyrics","lyrics":[]} for item in items]
+            self.contentUpdated.emit(self.songs, self.display_date, "success")
+            self.playbackStateChanged.emit()
+            return
+        schedule_items=[ScheduleItem(item) for item in items]
+        if self._lyric_thread:
+            self._lyric_thread.resolution_finished.disconnect()
+            self._lyric_thread.quit(); self._lyric_thread.wait(500)
+        self._lyric_thread=LyricsResolutionThread(schedule_items, self.config.api_url or DEFAULT_API_URL, True, self.config.netease_cookie)
+        self._lyric_thread.resolution_finished.connect(self._apply_lyrics_result)
+        self._lyric_thread.start()
+    def _apply_lyrics_result(self, results: List[Dict[str, Any]], *_: Any) -> None:
+        if not results or len(results)!=len(self.songs):
+            self.contentUpdated.emit(self.songs, self.display_date, "success")
+            return
+        self.playback_plan=results; self.playbackStateChanged.emit(); self.contentUpdated.emit(self.songs, self.display_date, "success")
+    @Slot()
+    def init_content(self) -> None:
+        logger.info("QML requested content init"); self.contentUpdated.emit(self.songs, self.display_date, self.status)
+    @Slot()
+    def force_refresh(self) -> None:
+        logger.info("Manual refresh requested"); self._retry_count=0; self._last_failure=None; self._refresh_schedule()
+    @Slot()
+    def force_lyrics_refresh(self) -> None:
+        logger.info("Manual lyrics refresh requested")
+        if self.songs:
+            self._start_lyric_resolution(self.songs)
+    def clear_cache(self) -> None:
+        try:
+            cache_dir=_cache_root()
+            for fp in cache_dir.glob("lyrics-cache-*.json"):
+                fp.unlink(missing_ok=True)
+        except Exception:
+            pass
+    async def test_connection(self) -> str:
+        api_url=(self.config.api_url or DEFAULT_API_URL).strip()
+        try:
+            resp=requests.get(api_url, headers=HEADERS, timeout=10, proxies={"http":None,"https":None})
+            if resp.ok:
+                return "ok"
+            return f"http_{resp.status_code}"
+        except requests.RequestException as exc:
+            return str(exc)
 
-    def handle_failure(self):
-        """处理失败情况"""
-        logger.warning("更新失败，10分钟后自动重试")
-        self.status = "error"
-        self.contentUpdated.emit([], "", "error")
-        self.retry_timer.start(10 * 60 * 1000)
+    @Slot(result=str)
+    def get_playback_state(self) -> str:
+        """返回当前播放状态 JSON（QML 每秒轮询）。active=true 表示当前处于某首歌播放窗口。"""
+        if not self.config.enable_lyrics:
+            return '{"active":false}'
+        plan=self.playback_plan
+        if not plan or not self.display_date:
+            return '{"active":false}'
+        start=_try_parse_clock(self.config.broadcast_start_time)
+        if start is None:
+            first=next((p.get("item") for p in plan if p.get("item")), None)
+            play_time=(first or {}).get("playTime") or None
+            if play_time:
+                start=_try_parse_clock(str(play_time.get("startTime") or play_time.get("start_time") or ""))
+        if start is None:
+            start=timedelta(0)
+        now=_now_bj()
+        dbg=_try_parse_debug_time(self.config.debug_playback_time)
+        if dbg is not None:
+            logger.debug("VoiceHub debug playback time override: {}", dbg.isoformat())
+            now=dbg
+        try:
+            if self.config.use_debug_schedule_date:
+                base_date=now.date()
+            else:
+                base_date=datetime.strptime(self.display_date[:10], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return '{"active":false}'
+        tz=timezone(timedelta(hours=8))
+        first_song_start=datetime.combine(base_date, datetime.min.time(), tzinfo=tz)+start
+        if now<first_song_start:
+            return '{"active":false}'
+        elapsed=now-first_song_start
+        cursor=timedelta(0)
+        total=len(plan)
+        for idx, entry in enumerate(plan):
+            duration=timedelta(milliseconds=_to_float(entry.get("durationMs")))
+            if duration<=timedelta(0) or entry.get("durationSource")=="unresolved":
+                return '{"active":false}'
+            if cursor<=elapsed<cursor+duration:
+                return self._build_playback_state(entry, elapsed-cursor, idx+1, total, (cursor+duration)-elapsed)
+            cursor+=duration
+        return '{"active":false,"pastEnd":true}'
 
-    def on_unload(self):
-        logger.info("VoiceHub插件卸载成功！")
-        self.retry_timer.stop()
-        self.update_timer.stop()
+    def _build_playback_state(self, entry: Dict[str, Any], song_position: timedelta, index: int, total: int, remaining: timedelta) -> str:
+        item=entry.get("item") or {}
+        song=item.get("song") or {}
+        seq=int(item.get("sequence",0) or 0)
+        artist=song.get("artist") or "未知艺术家"
+        title=song.get("title") or "未知歌曲"
+        lyrics=entry.get("lyrics") or []
+        status=entry.get("lyricStatus") or "no-lyrics"
+        source=entry.get("durationSource") or "fallback"
+        state={"active":True,"seq":seq,"index":index,"total":total,"remainingMs":int(remaining.total_seconds()*1000),"artist":artist,"title":title,"lyricStatus":status,"durationSource":source,"songPositionMs":int(song_position.total_seconds()*1000),"lyric":"","translation":"","cover":song.get("cover") or "","estimated":source=="fallback"}
+        if not lyrics:
+            state["lyric"]="歌词加载中" if status=="loading" else "暂无歌词"
+        else:
+            pos_ms=song_position.total_seconds()*1000
+            current=None
+            for line in lyrics:
+                if pos_ms>=_to_float(line.get("startMs")):
+                    current=line
+                else:
+                    break
+            if current is None:
+                state["lyric"]="前奏"
+            else:
+                state["lyric"]=current.get("text") or ""
+                state["translation"]=current.get("translation") or ""
+        return json.dumps(state, ensure_ascii=False)
+
+def _select_display_schedule(schedules: List[Dict[str, Any]], today: date) -> List[Dict[str, Any]]:
+    valid=[s for s in schedules if ScheduleItem(s).play_date!=date.min]
+    if not valid:
+        return []
+    todays=[s for s in valid if ScheduleItem(s).play_date==today]
+    if todays:
+        return sorted(todays, key=lambda s: int(s.get("sequence",0) or 0))
+    future=sorted({ScheduleItem(s).play_date for s in valid if ScheduleItem(s).play_date>today})
+    if not future:
+        return []
+    nearest=future[0]
+    return sorted([s for s in valid if ScheduleItem(s).play_date==nearest], key=lambda s: int(s.get("sequence",0) or 0))
