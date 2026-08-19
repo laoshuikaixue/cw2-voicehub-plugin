@@ -74,81 +74,125 @@ Widget {
         clip: true
         visible: root.inSong
 
-        RowLayout {
+        // 跟踪当前歌曲，切换时触发淡入动画
+        property string currentSongKey: (root.playbackState.title || "") + "|" + (root.playbackState.artist || "")
+        property string prevSongKey: ""
+        onCurrentSongKeyChanged: {
+            if (prevSongKey !== "" && currentSongKey !== "" && currentSongKey !== prevSongKey) {
+                songInAnim.restart()
+            }
+            prevSongKey = currentSongKey
+        }
+
+        Item {
+            id: lyricContent
             anchors.fill: parent
-            spacing: root.miniMode ? 0 : 10
 
-            // 封面（仅普通模式显示，正方形填满内容区高度，圆角裁剪，加载失败自动隐藏）
-            Rectangle {
-                id: coverBox
-                Layout.fillHeight: true
-                Layout.preferredWidth: coverBox.height
-                visible: !root.miniMode && root.playbackState.cover && coverImage.status === Image.Ready
-                radius: width * 0.22
-                color: Qt.alpha(Theme.currentTheme.colors.textSecondaryColor, 0.18)
-                clip: true
+            RowLayout {
+                anchors.fill: parent
+                spacing: root.miniMode ? 0 : 10
 
-                Image {
-                    id: coverImage
-                    anchors.fill: parent
-                    source: root.playbackState.cover || ""
-                    fillMode: Image.PreserveAspectCrop
-                    asynchronous: true
-                    cache: true
-                }
-            }
+                // 封面（仅普通模式显示，正方形填满内容区高度，圆角裁剪，加载失败自动隐藏）
+                Rectangle {
+                    id: coverBox
+                    Layout.fillHeight: true
+                    Layout.preferredWidth: coverBox.height
+                    visible: !root.miniMode && root.playbackState.cover && coverImage.status === Image.Ready
+                    radius: width * 0.22
+                    color: Qt.alpha(Theme.currentTheme.colors.textSecondaryColor, 0.18)
+                    clip: true
 
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                spacing: root.miniMode ? 0 : 2
-
-                Item { Layout.fillHeight: true }
-
-                // 迷你模式下标题隐藏，这里补充歌曲信息行
-                Text {
-                    visible: root.miniMode
-                    text: "♪ #" + (root.playbackState.seq || "") + "/" + (root.playbackState.total || "") + " " + (root.playbackState.artist || "") + " - " + (root.playbackState.title || "")
-                    font.pointSize: 9
-                    font.bold: true
-                    wrapMode: Text.NoWrap
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                    color: Theme.currentTheme.colors.textSecondaryColor
-                }
-
-                // 当前歌词行（主内容区，大号显示）
-                Text {
-                    id: lyricText
-                    text: root.playbackState.lyric || ""
-                    font.pointSize: root.miniMode ? 11 : 13
-                    font.bold: true
-                    wrapMode: Text.Wrap
-                    maximumLineCount: root.miniMode ? 1 : 2
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                    color: Theme.currentTheme.colors.textColor
-                }
-
-                // 副行：有译文显示译文，否则预览下一行歌词（次要色）
-                Text {
-                    id: subLyricText
-                    visible: text !== ""
-                    text: {
-                        var trans = root.playbackState.translation || ""
-                        if (trans !== "") return trans
-                        return root.playbackState.next || ""
+                    Image {
+                        id: coverImage
+                        anchors.fill: parent
+                        source: root.playbackState.cover || ""
+                        fillMode: Image.PreserveAspectCrop
+                        asynchronous: true
+                        cache: true
                     }
-                    font.pointSize: root.miniMode ? 8 : 9
-                    wrapMode: Text.NoWrap
-                    elide: Text.ElideRight
-                    Layout.fillWidth: true
-                    opacity: 0.75
-                    color: Theme.currentTheme.colors.textSecondaryColor
                 }
 
-                Item { Layout.fillHeight: true }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: root.miniMode ? 0 : 1
+
+                    Item { Layout.fillHeight: true }
+
+                    // 迷你模式下标题隐藏，这里补充歌曲信息行
+                    Text {
+                        visible: root.miniMode
+                        text: "♪ #" + (root.playbackState.seq || "") + "/" + (root.playbackState.total || "") + " " + (root.playbackState.artist || "") + " - " + (root.playbackState.title || "")
+                        font.pointSize: 8
+                        font.bold: true
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                        color: Theme.currentTheme.colors.textSecondaryColor
+                    }
+
+                    // 当前歌词行（主内容区，大号显示，切换时淡入）
+                    Text {
+                        id: lyricText
+                        text: root.playbackState.lyric || ""
+                        font.pointSize: root.miniMode ? 10 : 12
+                        font.bold: true
+                        wrapMode: Text.Wrap
+                        maximumLineCount: root.miniMode ? 1 : 2
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                        color: Theme.currentTheme.colors.textColor
+                        onTextChanged: lyricFadeAnim.restart()
+
+                        NumberAnimation {
+                            id: lyricFadeAnim
+                            target: lyricText
+                            property: "opacity"
+                            from: 0.25
+                            to: 1
+                            duration: 250
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+
+                    // 副行：有译文显示译文，否则预览下一行歌词（次要色）
+                    Text {
+                        id: subLyricText
+                        visible: text !== ""
+                        text: {
+                            var trans = root.playbackState.translation || ""
+                            if (trans !== "") return trans
+                            return root.playbackState.next || ""
+                        }
+                        font.pointSize: root.miniMode ? 7 : 8
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                        opacity: 0.75
+                        color: Theme.currentTheme.colors.textSecondaryColor
+                        onTextChanged: subFadeAnim.restart()
+
+                        NumberAnimation {
+                            id: subFadeAnim
+                            target: subLyricText
+                            property: "opacity"
+                            from: 0.1
+                            to: 0.75
+                            duration: 250
+                            easing.type: Easing.OutCubic
+                        }
+                    }
+
+                    Item { Layout.fillHeight: true }
+                }
             }
+        }
+
+        // 歌曲切换动画：淡入 + 轻微放大
+        ParallelAnimation {
+            id: songInAnim
+            NumberAnimation { target: lyricContent; property: "opacity"; from: 0; to: 1; duration: 350; easing.type: Easing.OutCubic }
+            NumberAnimation { target: lyricContent; property: "scale"; from: 0.96; to: 1; duration: 350; easing.type: Easing.OutCubic }
         }
     }
 

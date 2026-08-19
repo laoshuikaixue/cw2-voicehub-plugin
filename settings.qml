@@ -10,6 +10,14 @@ FluentPage {
     property var settings: Configs.data.plugins.configs[pluginId]
     title: qsTr("VoiceHub 插件设置")
 
+    // 保存配置：写入全局配置 + 同步插件运行时模型（Configs.setPlugin 不会更新插件内存，必须双写才能即时生效）
+    function saveSetting(key, value) {
+        Configs.setPlugin(pluginId, key, value)
+        if (backend && typeof backend.update_runtime_config === "function") {
+            backend.update_runtime_config(key, value)
+        }
+    }
+
     ColumnLayout {
         Layout.fillWidth: true
         spacing: 0
@@ -27,8 +35,8 @@ FluentPage {
                     Layout.fillWidth: true
                     text: (settings && settings.api_url) ? settings.api_url : "https://voicehub.lao-shui.top/api/songs/public"
                     placeholderText: "https://example.com/api/songs/public"
-                    onTextEdited: Configs.setPlugin(pluginId, "api_url", text)
-                    onEditingFinished: Configs.setPlugin(pluginId, "api_url", text)
+                    onTextEdited: saveSetting("api_url", text)
+                    onEditingFinished: saveSetting("api_url", text)
                 }
                 Text {
                     text: qsTr("默认: https://voicehub.lao-shui.top/api/songs/public")
@@ -47,7 +55,7 @@ FluentPage {
                 id: enableLyricsBox
                 Layout.alignment: Qt.AlignRight
                 checked: settings ? settings.enable_lyrics !== false : true
-                onClicked: Configs.setPlugin(pluginId, "enable_lyrics", checked)
+                onClicked: saveSetting("enable_lyrics", checked)
             }
         }
 
@@ -62,8 +70,8 @@ FluentPage {
                 Layout.fillWidth: false
                 text: (settings && settings.broadcast_start_time) ? settings.broadcast_start_time : "12:20:00"
                 placeholderText: "12:20:00"
-                onTextEdited: Configs.setPlugin(pluginId, "broadcast_start_time", text)
-                onEditingFinished: Configs.setPlugin(pluginId, "broadcast_start_time", text)
+                onTextEdited: saveSetting("broadcast_start_time", text)
+                onEditingFinished: saveSetting("broadcast_start_time", text)
             }
         }
 
@@ -77,15 +85,15 @@ FluentPage {
                 CheckBox {
                     id: debugDateBox
                     checked: settings ? settings.use_debug_schedule_date === true : false
-                    onClicked: Configs.setPlugin(pluginId, "use_debug_schedule_date", checked)
+                    onClicked: saveSetting("use_debug_schedule_date", checked)
                 }
                 TextField {
                     id: debugDateField
                     Layout.preferredWidth: 180
                     text: (settings && settings.debug_schedule_date) ? settings.debug_schedule_date : "1970-01-01"
                     placeholderText: "yyyy-MM-dd"
-                    onTextEdited: Configs.setPlugin(pluginId, "debug_schedule_date", text)
-                    onEditingFinished: Configs.setPlugin(pluginId, "debug_schedule_date", text)
+                    onTextEdited: saveSetting("debug_schedule_date", text)
+                    onEditingFinished: saveSetting("debug_schedule_date", text)
                 }
             }
         }
@@ -101,8 +109,8 @@ FluentPage {
                 Layout.fillWidth: false
                 text: (settings && settings.debug_playback_time) ? settings.debug_playback_time : ""
                 placeholderText: "yyyy-MM-dd HH:mm:ss 或 HH:mm:ss"
-                onTextEdited: Configs.setPlugin(pluginId, "debug_playback_time", text)
-                onEditingFinished: Configs.setPlugin(pluginId, "debug_playback_time", text)
+                onTextEdited: saveSetting("debug_playback_time", text)
+                onEditingFinished: saveSetting("debug_playback_time", text)
             }
         }
 
@@ -116,8 +124,8 @@ FluentPage {
                 Layout.fillWidth: true
                 text: (settings && settings.netease_cookie) ? settings.netease_cookie : ""
                 placeholderText: "MUSIC_U=...; ..."
-                onTextEdited: Configs.setPlugin(pluginId, "netease_cookie", text)
-                onEditingFinished: Configs.setPlugin(pluginId, "netease_cookie", text)
+                onTextEdited: saveSetting("netease_cookie", text)
+                onEditingFinished: saveSetting("netease_cookie", text)
             }
         }
 
@@ -167,19 +175,19 @@ FluentPage {
                 text: qsTr("重置为默认")
                 onClicked: {
                     apiUrlField.text = "https://voicehub.lao-shui.top/api/songs/public"
-                    Configs.setPlugin(pluginId, "api_url", apiUrlField.text)
+                    saveSetting("api_url", apiUrlField.text)
                     startTimeField.text = "12:20:00"
-                    Configs.setPlugin(pluginId, "broadcast_start_time", startTimeField.text)
+                    saveSetting("broadcast_start_time", startTimeField.text)
                     cookieField.text = ""
-                    Configs.setPlugin(pluginId, "netease_cookie", cookieField.text)
+                    saveSetting("netease_cookie", cookieField.text)
                     debugDateBox.checked = false
-                    Configs.setPlugin(pluginId, "use_debug_schedule_date", false)
+                    saveSetting("use_debug_schedule_date", false)
                     debugDateField.text = "1970-01-01"
-                    Configs.setPlugin(pluginId, "debug_schedule_date", debugDateField.text)
+                    saveSetting("debug_schedule_date", debugDateField.text)
                     debugTimeField.text = ""
-                    Configs.setPlugin(pluginId, "debug_playback_time", debugTimeField.text)
+                    saveSetting("debug_playback_time", debugTimeField.text)
                     enableLyricsBox.checked = true
-                    Configs.setPlugin(pluginId, "enable_lyrics", true)
+                    saveSetting("enable_lyrics", true)
                     floatLayer.createInfoBar({ title: qsTr("重置成功"), text: qsTr("已恢复默认配置"), severity: Severity.Success })
                 }
             }

@@ -17,7 +17,7 @@ DEFAULT_API_URL = "https://voicehub.lao-shui.top/api/songs/public"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
 LAST_RESORT_DURATION = timedelta(minutes=4)
 LOADING_TIMEOUT = timedelta(seconds=60)
-LYRIC_CACHE_VERSION = 8
+LYRIC_CACHE_VERSION = 9
 
 class Song:
     def __init__(self, data: Dict[str, Any]) -> None:
@@ -167,20 +167,27 @@ _LRC_TIME_RE=re.compile(r"\[(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?\]")
 _ENHANCED_WORD_RE=re.compile(r"<(\d{1,2}):(\d{2})(?:[\.:](\d{1,3}))?>([^<]*)")
 _QRC_LINE_RE=re.compile(r"^\[(\d+),(\d+)\](.*)$", re.DOTALL)
 _QRC_WORD_RE=re.compile(r"([^(]*)\((\d+),(\d+)\)")
-_TTML_RE=re.compile(r'<(?:p|span)[^>]*?begin="([^"]+)"[^>]*?(?:end="([^"]+)"|dur="([^"]+)")?[^>]*>(.*?)</(?:p|span)>', re.IGNORECASE|re.DOTALL)
+_TTML_RE=re.compile(r'<(p|span)([^>]*)>(.*?)</(?:p|span)>', re.IGNORECASE|re.DOTALL)
+_TTML_ATTR_RE=re.compile(r'(begin|end|dur)="([^"]*)"')
 _LRC_META_RE=re.compile(r"^\[(ti|ar|al|by|offset|re|ve|k):", re.IGNORECASE)
 _XML_TAG_RE=re.compile(r"<[^>]+>")
+_QRC_EXTRACT_RE=re.compile(r'LyricContent="([\s\S]*?)"', re.IGNORECASE)
 
 def _parse_best_lyrics(payload: Any) -> List[LyricLine]:
     if not isinstance(payload, _LyricPayload):
         return []
-    for candidate in (payload.ttml, payload.yrc, payload.lrc):
-        if not candidate:
-            continue
-        lines=_parse_ttml(candidate) if candidate is payload.ttml else _parse_smart_lrc(candidate)
+    if payload.ttml:
+        lines=_parse_ttml(payload.ttml)
         if lines:
             return lines
-    return []
+    if payload.yrc:
+        lines=_parse_qrc(payload.yrc)
+        if lines:
+            return lines
+        lines=_parse_smart_lrc(payload.yrc)
+        if lines:
+            return lines
+    return _parse_smart_lrc(payload.lrc)
 
 def _parse_smart_lrc(text: Optional[str]) -> List[LyricLine]:
     if not text:
@@ -190,7 +197,7 @@ def _parse_smart_lrc(text: Optional[str]) -> List[LyricLine]:
         result=_parse_enhanced_lrc(text)
         if result:
             return result
-    if sum(len(_LRC_TIME_RE.findall(line)) for line in lines)>len(lines):
+    if any(len(_LRC_TIME_RE.findall(line))>1 for line in lines):
         result=_parse_word_by_word_lrc(text)
         if result:
             return result
@@ -199,40 +206,46 @@ def _parse_smart_lrc(text: Optional[str]) -> List[LyricLine]:
 def _parse_enhanced_lrc(text: str) -> List[LyricLine]:
     result: List[LyricLine]=[]
     for line in text.splitlines():
-        words=_ENHANCED_WORD_RE.findall(line)
-        if not words:
+        line=line.strip()
+        if not line or _LRC_META_RE.match(line):
             continue
-        for h,m,s,word in words:
-            h_i,m_i=int(h),int(m)
-            s_f=float(s)/1000.0 if len(s)>2 else float(s)
-            start=timedelta(seconds=h_i*60+m_i+s_f)
-            result.append(LyricLine(start, start+timedelta(seconds=1), word.strip()))
-    if len(result)>=2:
-        for i in range(len(result)-1):
-            result[i].end=result[i+1].start
+        line_match=_LRC_TIME_RE.search(line)
+        if not line_match:
+            continue
+        content=line[line_match.end():]
+        word_matches=list(_ENHANCED_WORD_RE.finditer(content))
+        merged="".join(wm.group(4) for wm in word_matches).strip() if word_matches else _ENHANCED_WORD_RE.sub("", content).strip()
+        if not merged:
+            continue
+        start=_parse_lrc_timestamp(line_match.groups())
+        end=(_parse_lrc_timestamp(word_matches[-1].groups())+timedelta(seconds=1)) if word_matches else start+timedelta(seconds=1)
+        result.append(LyricLine(start, end, merged))
+    _complete_line_ends(result)
     return result
 
 def _parse_word_by_word_lrc(text: str) -> List[LyricLine]:
     result: List[LyricLine]=[]
     for line in text.splitlines():
-        matches=_LRC_TIME_RE.findall(line)
-        if len(matches)<=1:
+        line=line.strip()
+        if not line or _LRC_META_RE.match(line):
             continue
-        text_part=_LRC_TIME_RE.sub("",line).strip()
-        if not text_part:
+        matches=list(_LRC_TIME_RE.finditer(line))
+        if not matches:
             continue
-        for idx,(h,m,s) in enumerate(matches):
-            h_i,m_i=int(h),int(m)
-            s_f=float(s)/1000.0 if s and len(s)>2 else float(s or 0)
-            start=timedelta(seconds=h_i*60+m_i+s_f)
-            end=timedelta(0)
-            if idx+1<len(matches):
-                nh,nm,ns=matches[idx+1]
-                ns_f=float(ns)/1000.0 if ns and len(ns)>2 else float(ns or 0)
-                end=timedelta(seconds=int(nh)*60+int(nm)+ns_f)
-            else:
-                end=start+timedelta(seconds=1)
-            result.append(LyricLine(start,end,text_part))
+        segments: List[Tuple[timedelta, str]]=[]
+        for i, match in enumerate(matches):
+            content_start=match.end()
+            content_end=matches[i+1].start() if i+1<len(matches) else len(line)
+            seg=line[content_start:content_end]
+            if seg:
+                segments.append((_parse_lrc_timestamp(match.groups()), seg))
+        if not segments:
+            continue
+        merged="".join(seg for _,seg in segments).strip()
+        if not merged:
+            continue
+        result.append(LyricLine(min(start for start,_ in segments), segments[-1][0]+timedelta(seconds=1), merged))
+    _complete_line_ends(result)
     return result
 
 def _parse_line_lrc(text: str) -> List[LyricLine]:
@@ -241,62 +254,91 @@ def _parse_line_lrc(text: str) -> List[LyricLine]:
         line=line.strip()
         if not line or _LRC_META_RE.match(line):
             continue
-        times=_LRC_TIME_RE.findall(line)
-        if not times:
+        matches=list(_LRC_TIME_RE.finditer(line))
+        if not matches:
             continue
-        content=_LRC_TIME_RE.sub("",line).strip()
+        content=_LRC_TIME_RE.sub("", line).strip()
         if not content:
             continue
-        start=_parse_lrc_line_time(int(times[0][0]), int(times[0][1]), _safe_float(times[0][2]))
-        end=start+timedelta(seconds=3)
-        if len(times)>1:
-            end=_parse_lrc_line_time(int(times[1][0]), int(times[1][1]), _safe_float(times[1][2]))
-        result.append(LyricLine(start,end,content))
+        for match in matches:
+            result.append(LyricLine(_parse_lrc_timestamp(match.groups()), timedelta(0), content))
+    result.sort(key=lambda x: x.start)
+    for i,line in enumerate(result):
+        line.end=result[i+1].start if i+1<len(result) else line.start+timedelta(seconds=5)
     return result
 
-def _parse_qrc(text: str) -> List[LyricLine]:
+def _parse_qrc(text: Optional[str]) -> List[LyricLine]:
     result: List[LyricLine]=[]
-    for line in text.splitlines():
+    if not text:
+        return result
+    raw=_extract_qrc_content(text) or text
+    for line in raw.splitlines():
+        line=line.strip()
+        if not line or _LRC_META_RE.match(line):
+            continue
         m=_QRC_LINE_RE.match(line)
         if not m:
             continue
-        begin=timedelta(milliseconds=int(m.group(1)))
-        dur=timedelta(milliseconds=int(m.group(2)))
-        content=_XML_TAG_RE.sub("", m.group(3)).strip()
-        words=_QRC_WORD_RE.findall(content)
-        if words:
-            per_word=dur/max(len(words),1)
-            cursor=begin
-            for word,_,_ in words:
-                nxt=cursor+per_word
-                result.append(LyricLine(cursor,nxt,word.strip()))
-                cursor=nxt
-        else:
-            result.append(LyricLine(begin,begin+dur,content))
-    return result
-
-def _parse_ttml(text: str) -> List[LyricLine]:
-    if not text:
-        return []
-    result: List[LyricLine]=[]
-    for m in _TTML_RE.finditer(text):
-        begin_s=_parse_timecode(m.group(1))
-        end_s=_parse_timecode(m.group(2)) if m.group(2) else None
-        dur_s=_parse_timecode(m.group(3)) if m.group(3) else None
-        content=m.group(4).strip()
-        if not content:
+        begin=int(m.group(1)); dur=int(m.group(2))
+        words=[w for w,_s,_d in _QRC_WORD_RE.findall(m.group(3)) if w]
+        merged="".join(words).strip()
+        if not merged:
             continue
-        start=timedelta(seconds=begin_s)
-        end=timedelta(seconds=end_s if end_s is not None else begin_s+(dur_s or 3))
-        result.append(LyricLine(start,end,_XML_TAG_RE.sub("",content)))
+        result.append(LyricLine(timedelta(milliseconds=begin), timedelta(milliseconds=begin+dur), merged))
+    _complete_line_ends(result)
     return result
 
-def _parse_timecode(value: str) -> float:
+def _parse_ttml(text: Optional[str]) -> List[LyricLine]:
+    result: List[LyricLine]=[]
+    if not text:
+        return result
+    for m in _TTML_RE.finditer(text):
+        merged=_decode_xml(_XML_TAG_RE.sub("", m.group(3))).strip()
+        attrs=dict(_TTML_ATTR_RE.findall(m.group(2)))
+        start_s=_parse_timecode(attrs.get("begin","")) if attrs.get("begin") else None
+        if not merged or start_s is None:
+            continue
+        start=timedelta(seconds=start_s)
+        explicit_end_s=_parse_timecode(attrs["end"]) if attrs.get("end") else None
+        duration_s=_parse_timecode(attrs["dur"]) if attrs.get("dur") else None
+        if explicit_end_s is not None:
+            end=timedelta(seconds=explicit_end_s)
+        elif duration_s is not None:
+            end=start+timedelta(seconds=duration_s)
+        else:
+            end=start+timedelta(seconds=5)
+        result.append(LyricLine(start, end, merged))
+    _complete_line_ends(result)
+    return result
+
+def _complete_line_ends(lines: List[LyricLine]) -> None:
+    lines.sort(key=lambda x: x.start)
+    for i,line in enumerate(lines):
+        next_line=lines[i+1] if i+1<len(lines) else None
+        if next_line is not None and (line.end<=line.start or line.end>next_line.start):
+            line.end=next_line.start
+        elif line.end<=line.start:
+            line.end=line.start+timedelta(seconds=5)
+
+def _extract_qrc_content(raw: str) -> Optional[str]:
+    m=_QRC_EXTRACT_RE.search(raw)
+    if not m:
+        return None
+    return _decode_xml(m.group(1)).replace("\\n", "\n").replace("\\r", "\r")
+
+def _decode_xml(value: str) -> str:
+    return value.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+
+def _parse_timecode(value: str) -> Optional[float]:
     value=value.strip()
     if not value:
-        return 0.0
-    parts=value.split(":")
+        return None
     try:
+        if value.lower().endswith("ms"):
+            return float(value[:-2])/1000.0
+        if value.lower().endswith("s"):
+            return float(value[:-1])
+        parts=value.split(":")
         if len(parts)==3:
             h,m,s=parts
             return int(h)*3600+int(m)*60+float(s)
@@ -305,7 +347,13 @@ def _parse_timecode(value: str) -> float:
             return int(m)*60+float(s)
         return float(parts[0])
     except ValueError:
-        return 0.0
+        return None
+
+def _parse_lrc_timestamp(groups: Tuple) -> timedelta:
+    minutes=int(groups[0]); seconds=int(groups[1])
+    ms_text=(groups[2] or "0") if len(groups)>2 else "0"
+    ms_text=(ms_text+"00")[:3]
+    return timedelta(milliseconds=minutes*60000+seconds*1000+int(ms_text))
 
 def _safe_float(value: Optional[str]) -> Optional[float]:
     if value is None:
@@ -314,16 +362,6 @@ def _safe_float(value: Optional[str]) -> Optional[float]:
         return float(value)
     except ValueError:
         return None
-
-def _parse_lrc_line_time(h: int, m: int, s: Optional[float]) -> timedelta:
-    seconds=h*60+m
-    if s is None:
-        return timedelta(seconds=seconds)
-    if s>59:
-        seconds+=s/100.0
-    else:
-        seconds+=s
-    return timedelta(seconds=seconds)
 
 def _estimated_duration_from_lyrics(lyrics: List[LyricLine]) -> timedelta:
     if not lyrics:
@@ -1016,6 +1054,16 @@ class Plugin(CW2Plugin):
         logger.info("Manual lyrics refresh requested")
         if self.songs:
             self._start_lyric_resolution(self.songs, force=True)
+    @Slot(str, "QVariant")
+    def update_runtime_config(self, key: str, value) -> None:
+        """设置页保存后同步运行时配置：Configs.setPlugin 不会更新插件内存模型，须由设置页显式调用"""
+        if not hasattr(self.config, key):
+            return
+        try:
+            setattr(self.config, key, value)
+            logger.debug("VoiceHub runtime config updated: {} = {}", key, value)
+        except Exception as exc:
+            logger.debug("VoiceHub runtime config update failed: {} -> {}", key, exc)
     @Slot()
     def clear_cache(self) -> None:
         try:
