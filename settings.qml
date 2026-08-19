@@ -35,7 +35,6 @@ FluentPage {
                     Layout.fillWidth: true
                     text: (settings && settings.api_url) ? settings.api_url : "https://voicehub.lao-shui.top/api/songs/public"
                     placeholderText: "https://example.com/api/songs/public"
-                    onTextEdited: saveSetting("api_url", text)
                     onEditingFinished: saveSetting("api_url", text)
                 }
                 Text {
@@ -70,7 +69,6 @@ FluentPage {
                 Layout.fillWidth: false
                 text: (settings && settings.broadcast_start_time) ? settings.broadcast_start_time : "12:20:00"
                 placeholderText: "12:20:00"
-                onTextEdited: saveSetting("broadcast_start_time", text)
                 onEditingFinished: saveSetting("broadcast_start_time", text)
             }
         }
@@ -108,7 +106,6 @@ FluentPage {
                     Layout.preferredWidth: 180
                     text: (settings && settings.debug_schedule_date) ? settings.debug_schedule_date : "1970-01-01"
                     placeholderText: "yyyy-MM-dd"
-                    onTextEdited: saveSetting("debug_schedule_date", text)
                     onEditingFinished: saveSetting("debug_schedule_date", text)
                 }
             }
@@ -125,7 +122,6 @@ FluentPage {
                 Layout.fillWidth: false
                 text: (settings && settings.debug_playback_time) ? settings.debug_playback_time : ""
                 placeholderText: "yyyy-MM-dd HH:mm:ss 或 HH:mm:ss"
-                onTextEdited: saveSetting("debug_playback_time", text)
                 onEditingFinished: saveSetting("debug_playback_time", text)
             }
         }
@@ -140,7 +136,7 @@ FluentPage {
                 Layout.fillWidth: true
                 text: (settings && settings.netease_cookie) ? settings.netease_cookie : ""
                 placeholderText: "MUSIC_U=...; ..."
-                onTextEdited: saveSetting("netease_cookie", text)
+                echoMode: TextInput.Password
                 onEditingFinished: saveSetting("netease_cookie", text)
             }
         }
@@ -252,4 +248,3 @@ FluentPage {
         xhr.send()
     }
 }
-

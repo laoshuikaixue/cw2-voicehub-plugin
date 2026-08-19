@@ -7,7 +7,7 @@
   "id": "com.laoshui.voicehub",
   "api_version": ">=0.1.0",
   "readme": "README.md",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "icon": "icon.png",
   "description": "展示广播站当日排期歌曲，按播放顺序显示歌曲信息，支持歌词/缓存/排期校验"
 }
