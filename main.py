@@ -550,7 +550,7 @@ class LyricsResolutionThread(QThread):
                 last_error=exc
             if payload.lrc or payload.yrc or payload.ttml:
                 return payload
-            # VoiceHub 源失败或无歌词时回退 VKeys（对齐 ClassIsland 行为）
+            # VoiceHub 源失败或无歌词时回退 VKeys
             try:
                 payload=self._fetch_vkeys_lyrics(platform if platform in ("tencent","qq") else "netease", music_id)
                 if payload.lrc or payload.yrc or payload.ttml:
@@ -563,7 +563,7 @@ class LyricsResolutionThread(QThread):
             logger.debug("lyrics fetch errors: {}", last_error)
         return _LYRIC_EMPTY
     def _fetch_netease_lyrics(self, music_id: str, origin: str) -> _LyricPayload:
-        """并行请求 LRC 与 YRC，任一成功即可，对齐 ClassIsland。"""
+        """并行请求 LRC 与 YRC，任一成功即可。"""
         lrc_url=f"{origin}/api/api-enhanced/netease/lyric?id={music_id}"
         yrc_url=f"{origin}/api/api-enhanced/netease/lyric/new?id={music_id}"
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -635,7 +635,7 @@ class LyricsResolutionThread(QThread):
                 return probe
         except Exception:
             pass
-        # URL 接口失败或无效时回退歌曲详情接口（对齐 ClassIsland）
+        # URL 接口失败或无效时回退歌曲详情接口
         return self._fetch_netease_detail_duration(music_id, origin)
     def _probe_music_url(self, url: str) -> _DurationProbe:
         text=_http_get_text(url, self._session)
@@ -752,7 +752,7 @@ def _probe_duration_from_body(body: Dict[str, Any]) -> timedelta:
     return timedelta(0)
 
 def _estimate_audio_duration(body: Dict[str, Any]) -> timedelta:
-    """从音频 URL 响应体估算时长：优先 br+size，其次下载音频头读码率（对齐 ClassIsland）。"""
+    """从音频 URL 响应体估算时长：优先 br+size，其次下载音频头读码率。"""
     bitrate=_to_float(_try_get(body,"br"))
     size=_to_float(_try_get(body,"size"))
     if bitrate>0 and size>0:
@@ -961,7 +961,7 @@ class Plugin(CW2Plugin):
             self._set_state("no_schedule", "暂无排期数据")
             return
         self.songs=todays; self.display_date=todays[0].get("playDate","")[:10]
-        # 先用兜底时长立即构建播放计划：到点即显示歌名+歌词加载中，解析完成后无缝替换（对齐 ClassIsland 的播放窗口行为）
+        # 先用兜底时长立即构建播放计划：到点即显示歌名+歌词加载中，解析完成后无缝替换
         self.playback_plan=[{"item":item,"durationMs":int(LAST_RESORT_DURATION.total_seconds()*1000),"durationSource":"fallback","lyricStatus":"loading","lyrics":[]} for item in todays]
         self.playbackStateChanged.emit()
         self.status="success"; self.contentUpdated.emit(self.songs, self.display_date, "success")
@@ -1076,7 +1076,7 @@ class Plugin(CW2Plugin):
             if cursor<=elapsed<cursor+duration:
                 return self._build_playback_state(entry, elapsed-cursor, idx+1, total, (cursor+duration)-elapsed)
             cursor+=duration
-        return json.dumps({"active":False,"pastEnd":True,"startTime":self.config.broadcast_start_time or "","debugTime":self.config.debug_playback_time or ""}, ensure_ascii=False)
+        return '{"active":false}'
 
     def _build_playback_state(self, entry: Dict[str, Any], song_position: timedelta, index: int, total: int, remaining: timedelta) -> str:
         item=entry.get("item") or {}
@@ -1087,22 +1087,24 @@ class Plugin(CW2Plugin):
         lyrics=entry.get("lyrics") or []
         status=entry.get("lyricStatus") or "no-lyrics"
         source=entry.get("durationSource") or "fallback"
-        state={"active":True,"seq":seq,"index":index,"total":total,"remainingMs":int(remaining.total_seconds()*1000),"artist":artist,"title":title,"lyricStatus":status,"durationSource":source,"songPositionMs":int(song_position.total_seconds()*1000),"lyric":"","translation":"","cover":song.get("cover") or "","estimated":source=="fallback"}
+        state={"active":True,"seq":seq,"index":index,"total":total,"remainingMs":int(remaining.total_seconds()*1000),"durationMs":int(_to_float(entry.get("durationMs"))),"artist":artist,"title":title,"lyricStatus":status,"durationSource":source,"songPositionMs":int(song_position.total_seconds()*1000),"lyric":"","translation":"","next":"","cover":song.get("cover") or "","estimated":source=="fallback"}
         if not lyrics:
             state["lyric"]="歌词加载中" if status=="loading" else "暂无歌词"
         else:
             pos_ms=song_position.total_seconds()*1000
-            current=None
-            for line in lyrics:
+            idx=-1
+            for i,line in enumerate(lyrics):
                 if pos_ms>=_to_float(line.get("startMs")):
-                    current=line
+                    idx=i
                 else:
                     break
-            if current is None:
+            if idx<0:
                 state["lyric"]="前奏"
+                state["next"]=(lyrics[0].get("text") or "") if lyrics else ""
             else:
-                state["lyric"]=current.get("text") or ""
-                state["translation"]=current.get("translation") or ""
+                state["lyric"]=lyrics[idx].get("text") or ""
+                state["translation"]=lyrics[idx].get("translation") or ""
+                state["next"]=(lyrics[idx+1].get("text") or "") if idx+1<len(lyrics) else ""
         return json.dumps(state, ensure_ascii=False)
 
 def _select_display_schedule(schedules: List[Dict[str, Any]], today: date) -> List[Dict[str, Any]]:

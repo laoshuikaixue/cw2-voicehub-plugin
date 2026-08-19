@@ -19,7 +19,7 @@ Widget {
         if (inSong) {
             var seq = playbackState.seq || ""
             var total = playbackState.total || ""
-            return "♪ #" + seq + "/" + total + " " + (playbackState.artist || "") + " - " + (playbackState.title || "") + "（剩余 " + fmtTime(playbackState.remainingMs) + "）"
+            return "♪ #" + seq + "/" + total + " " + (playbackState.artist || "") + " - " + (playbackState.title || "")
         }
         return displayDate ? qsTr("VoiceHub广播站排期 | ") + displayDate : qsTr("VoiceHub广播站排期")
     }
@@ -57,15 +57,6 @@ Widget {
         onTriggered: pollPlayback()
     }
 
-    function fmtTime(ms) {
-        var s = Math.max(0, Math.round((ms || 0) / 1000))
-        var m = Math.floor(s / 60); s = s % 60
-        var h = Math.floor(m / 60); m = m % 60
-        var ss = (s < 10 ? "0" : "") + s
-        if (h > 0) return h + ":" + (m < 10 ? "0" : "") + m + ":" + ss
-        return m + ":" + ss
-    }
-
     function pollPlayback() {
         if (!backend || typeof backend.get_playback_state !== "function") return
         try {
@@ -85,16 +76,15 @@ Widget {
 
         RowLayout {
             anchors.fill: parent
-            spacing: root.miniMode ? 0 : 12
+            spacing: root.miniMode ? 0 : 10
 
-            // 封面（仅普通模式显示，加载失败自动隐藏）
+            // 封面（仅普通模式显示，正方形填满内容区高度，圆角裁剪，加载失败自动隐藏）
             Rectangle {
                 id: coverBox
-                Layout.preferredWidth: 56
-                Layout.preferredHeight: 56
-                Layout.alignment: Qt.AlignVCenter
+                Layout.fillHeight: true
+                Layout.preferredWidth: coverBox.height
                 visible: !root.miniMode && root.playbackState.cover && coverImage.status === Image.Ready
-                radius: 8
+                radius: width * 0.22
                 color: Qt.alpha(Theme.currentTheme.colors.textSecondaryColor, 0.18)
                 clip: true
 
@@ -111,7 +101,7 @@ Widget {
             ColumnLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                spacing: root.miniMode ? 0 : 3
+                spacing: root.miniMode ? 0 : 2
 
                 Item { Layout.fillHeight: true }
 
@@ -131,7 +121,7 @@ Widget {
                 Text {
                     id: lyricText
                     text: root.playbackState.lyric || ""
-                    font.pointSize: root.miniMode ? 12 : 16
+                    font.pointSize: root.miniMode ? 11 : 13
                     font.bold: true
                     wrapMode: Text.Wrap
                     maximumLineCount: root.miniMode ? 1 : 2
@@ -140,16 +130,20 @@ Widget {
                     color: Theme.currentTheme.colors.textColor
                 }
 
-                // 歌词译文（次要色）
+                // 副行：有译文显示译文，否则预览下一行歌词（次要色）
                 Text {
-                    visible: root.playbackState.translation !== undefined && root.playbackState.translation !== ""
-                    text: root.playbackState.translation || ""
-                    font.pointSize: root.miniMode ? 9 : 10
-                    wrapMode: Text.Wrap
-                    maximumLineCount: 1
+                    id: subLyricText
+                    visible: text !== ""
+                    text: {
+                        var trans = root.playbackState.translation || ""
+                        if (trans !== "") return trans
+                        return root.playbackState.next || ""
+                    }
+                    font.pointSize: root.miniMode ? 8 : 9
+                    wrapMode: Text.NoWrap
                     elide: Text.ElideRight
                     Layout.fillWidth: true
-                    Layout.topMargin: root.miniMode ? 0 : 2
+                    opacity: 0.75
                     color: Theme.currentTheme.colors.textSecondaryColor
                 }
 
@@ -213,23 +207,6 @@ Widget {
                         onImplicitHeightChanged: restartAnimTimer.restart()
                     }
                 }
-            }
-
-            Text {
-                visible: root.playbackState.pastEnd === true && status === "success"
-                text: {
-                    var start = root.playbackState.startTime || ""
-                    if (root.playbackState.debugTime) {
-                        return qsTr("已过今日播放窗口：调试播放时间 %1 晚于窗口结束（固定开始时间 %2）。请把调试播放时间改到窗口范围内，或调早固定开始时间").arg(root.playbackState.debugTime).arg(start)
-                    }
-                    return qsTr("已过今日播放窗口（固定开始时间 %1）。可调早固定开始时间，或在设置中填写“调试播放时间”随时预览歌词").arg(start)
-                }
-                font.pointSize: 10
-                wrapMode: Text.Wrap
-                horizontalAlignment: Text.AlignHCenter
-                Layout.fillWidth: true
-                Layout.topMargin: 4
-                color: Theme.currentTheme.colors.textSecondaryColor
             }
 
             Text {
