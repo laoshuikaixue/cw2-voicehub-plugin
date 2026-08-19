@@ -217,7 +217,13 @@ Widget {
 
             Text {
                 visible: root.playbackState.pastEnd === true && status === "success"
-                text: qsTr("已过今日播放窗口。可调早固定开始时间，或在设置中填写“调试播放时间”随时预览歌词")
+                text: {
+                    var start = root.playbackState.startTime || ""
+                    if (root.playbackState.debugTime) {
+                        return qsTr("已过今日播放窗口：调试播放时间 %1 晚于窗口结束（固定开始时间 %2）。请把调试播放时间改到窗口范围内，或调早固定开始时间").arg(root.playbackState.debugTime).arg(start)
+                    }
+                    return qsTr("已过今日播放窗口（固定开始时间 %1）。可调早固定开始时间，或在设置中填写“调试播放时间”随时预览歌词").arg(start)
+                }
                 font.pointSize: 10
                 wrapMode: Text.Wrap
                 horizontalAlignment: Text.AlignHCenter
