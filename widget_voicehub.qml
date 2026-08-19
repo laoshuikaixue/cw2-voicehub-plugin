@@ -7,8 +7,12 @@ import ClassWidgets.Theme
 
 Widget {
     id: root
-    // 宽度可通过设置“组件宽度”自定义（默认 400）；不能用内容宽推导，否则与全幅 MouseArea 形成绑定循环
-    implicitWidth: root.settings && root.settings.widget_width ? root.settings.widget_width : 400
+    // 宽度可通过设置“组件宽度”自定义（默认 400）；直接绑定 Configs.data 以实时响应变更
+    // （root.settings 是加载时快照，不响应更新）；不能用内容宽推导，否则与全幅 MouseArea 形成绑定循环
+    implicitWidth: {
+        var cfgs = Configs.data.plugins.configs["com.laoshui.voicehub"]
+        return cfgs && cfgs.widget_width ? cfgs.widget_width : 400
+    }
 
     property var songs: []
     property string displayDate: ""
