@@ -82,6 +82,7 @@ class PluginConfig(ConfigBaseModel):
     use_debug_schedule_date: bool = False
     debug_schedule_date: str = "1970-01-01"
     debug_playback_time: str = ""
+    widget_width: int = 400
 
 class LyricCacheEntry:
     def __init__(self, data: Dict[str, Any]) -> None:
@@ -1060,6 +1061,9 @@ class Plugin(CW2Plugin):
         if not hasattr(self.config, key):
             return
         try:
+            # QML 数值经 QVariant 传入为 float，整型字段需转 int（避免 pydantic 序列化警告）
+            if isinstance(value, float) and value.is_integer():
+                value=int(value)
             setattr(self.config, key, value)
             logger.debug("VoiceHub runtime config updated: {} = {}", key, value)
         except Exception as exc:

@@ -78,6 +78,22 @@ FluentPage {
         SettingCard {
             Layout.fillWidth: true
             Layout.bottomMargin: 4
+            title: qsTr("组件宽度")
+            description: qsTr("自定义组件宽度（像素，150-1200），修改后即时生效")
+            TextField {
+                id: widthField
+                Layout.preferredWidth: 120
+                Layout.fillWidth: false
+                text: settings && settings.widget_width ? String(settings.widget_width) : "400"
+                validator: IntValidator { bottom: 150; top: 1200 }
+                // 宽度仅失焦保存，避免输入中间态（如 "40"）生效导致组件闪窄
+                onEditingFinished: saveSetting("widget_width", parseInt(text) || 400)
+            }
+        }
+
+        SettingCard {
+            Layout.fillWidth: true
+            Layout.bottomMargin: 4
             title: qsTr("调试排期日期")
             description: qsTr("启用后组件会按指定日期加载排期")
             RowLayout {
@@ -178,6 +194,8 @@ FluentPage {
                     saveSetting("api_url", apiUrlField.text)
                     startTimeField.text = "12:20:00"
                     saveSetting("broadcast_start_time", startTimeField.text)
+                    widthField.text = "400"
+                    saveSetting("widget_width", 400)
                     cookieField.text = ""
                     saveSetting("netease_cookie", cookieField.text)
                     debugDateBox.checked = false

@@ -7,14 +7,14 @@ import ClassWidgets.Theme
 
 Widget {
     id: root
+    // 宽度可通过设置“组件宽度”自定义（默认 400）；不能用内容宽推导，否则与全幅 MouseArea 形成绑定循环
+    implicitWidth: root.settings && root.settings.widget_width ? root.settings.widget_width : 400
 
     property var songs: []
     property string displayDate: ""
     property string status: "loading"
     property var playbackState: ({ active: false })
     property bool inSong: playbackState && playbackState.active === true
-    // Text 最大宽度限制：组件宽度不再固定，由内容隐式宽度决定并支持外部自定义
-    property real textMaxWidth: 340
 
     // 标题：播放窗口内直接显示当前歌曲，其余时间显示排期标题
     text: {
@@ -72,10 +72,9 @@ Widget {
     // ============ 歌词视图（播放窗口内显示） ============
     Item {
         id: lyricView
-        // 子项的 parent 是 Widget 根节点：宽度由内容决定并水平居中，高度固定垂直居中，避免溢出
-        width: lyricRow.implicitWidth
+        // 子项的 parent 是 Widget 根节点：宽度填满组件自适应，高度固定垂直居中，避免溢出
+        width: parent.width
         height: root.miniMode ? 34 : 38
-        x: (parent.width - width) / 2
         y: (parent.height - height) / 2 + (root.inSong ? 0 : -14)
         clip: true
         // 向上退出：离开播放窗口时上移淡出，进入时从上落下淡入
@@ -99,7 +98,7 @@ Widget {
 
             RowLayout {
                 id: lyricRow
-                height: parent.height
+                anchors.fill: parent
                 spacing: root.miniMode ? 0 : 10
 
                 // 封面（仅普通模式显示，固定尺寸居中；clip 是矩形裁剪，圆角用 OpacityMask 蒙版实现）
@@ -131,6 +130,7 @@ Widget {
                 }
 
                 ColumnLayout {
+                    Layout.fillWidth: true
                     Layout.fillHeight: true
                     spacing: root.miniMode ? 0 : 1
 
@@ -144,7 +144,7 @@ Widget {
                         font.bold: true
                         wrapMode: Text.NoWrap
                         elide: Text.ElideRight
-                        Layout.preferredWidth: root.textMaxWidth
+                        Layout.fillWidth: true
                         color: Theme.currentTheme.colors.textSecondaryColor
                     }
 
@@ -157,7 +157,7 @@ Widget {
                         wrapMode: Text.Wrap
                         maximumLineCount: root.miniMode ? 1 : 2
                         elide: Text.ElideRight
-                        Layout.preferredWidth: root.textMaxWidth
+                        Layout.fillWidth: true
                         color: Theme.currentTheme.colors.textColor
                         onTextChanged: lyricFadeAnim.restart()
 
@@ -184,7 +184,7 @@ Widget {
                         font.pointSize: root.miniMode ? 7 : 8
                         wrapMode: Text.NoWrap
                         elide: Text.ElideRight
-                        Layout.preferredWidth: root.textMaxWidth
+                        Layout.fillWidth: true
                         opacity: 0.75
                         color: Theme.currentTheme.colors.textSecondaryColor
                         onTextChanged: subFadeAnim.restart()
@@ -216,9 +216,8 @@ Widget {
     // ============ 排期视图（非播放窗口时显示） ============
     Flickable {
         id: flickable
-        width: root.textMaxWidth
+        width: parent.width
         height: root.miniMode ? 34 : 38
-        x: (parent.width - width) / 2
         y: (parent.height - height) / 2
         visible: !root.inSong
         contentWidth: width
