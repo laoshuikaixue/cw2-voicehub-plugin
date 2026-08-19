@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls
+import Qt5Compat.GraphicalEffects
 import RinUI
 import ClassWidgets.Theme
 
@@ -70,9 +71,15 @@ Widget {
     // ============ 歌词视图（播放窗口内显示） ============
     Item {
         id: lyricView
-        anchors.fill: parent
+        // 子项的 parent 是 Widget 根节点而非内容区：高度固定并垂直居中，避免溢出组件边界；宽度保持全宽
+        width: parent.width
+        height: root.miniMode ? 34 : 38
+        y: (parent.height - height) / 2 + (root.inSong ? 0 : -14)
         clip: true
-        visible: root.inSong
+        // 向上退出：离开播放窗口时上移淡出，进入时从上落下淡入
+        opacity: root.inSong ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+        Behavior on y { NumberAnimation { duration: 300; easing.type: Easing.InOutQuad } }
 
         // 跟踪当前歌曲，切换时触发淡入动画
         property string currentSongKey: (root.playbackState.title || "") + "|" + (root.playbackState.artist || "")
@@ -92,15 +99,15 @@ Widget {
                 anchors.fill: parent
                 spacing: root.miniMode ? 0 : 10
 
-                // 封面（仅普通模式显示，正方形填满内容区高度，圆角裁剪，加载失败自动隐藏）
+                // 封面（仅普通模式显示，固定尺寸居中；clip 是矩形裁剪，圆角用 OpacityMask 蒙版实现）
                 Rectangle {
                     id: coverBox
-                    Layout.fillHeight: true
-                    Layout.preferredWidth: coverBox.height
+                    Layout.preferredWidth: 34
+                    Layout.preferredHeight: 34
+                    Layout.alignment: Qt.AlignVCenter
                     visible: !root.miniMode && root.playbackState.cover && coverImage.status === Image.Ready
-                    radius: width * 0.22
+                    radius: 8
                     color: Qt.alpha(Theme.currentTheme.colors.textSecondaryColor, 0.18)
-                    clip: true
 
                     Image {
                         id: coverImage
@@ -109,6 +116,14 @@ Widget {
                         fillMode: Image.PreserveAspectCrop
                         asynchronous: true
                         cache: true
+                        layer.enabled: true
+                        layer.effect: OpacityMask {
+                            maskSource: Rectangle {
+                                width: coverImage.width
+                                height: coverImage.height
+                                radius: 8
+                            }
+                        }
                     }
                 }
 
@@ -199,7 +214,9 @@ Widget {
     // ============ 排期视图（非播放窗口时显示） ============
     Flickable {
         id: flickable
-        anchors.fill: parent
+        width: parent.width
+        height: root.miniMode ? 34 : 38
+        y: (parent.height - height) / 2
         visible: !root.inSong
         contentWidth: width
         contentHeight: contentLayout.height
